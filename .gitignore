@@ -1,0 +1,17 @@
+*.zip
+!releases/**/*.zip
+releases/*/next/
+
+# Personal dev data (logs, SavedVariables backups)
+logs/
+data/
+
+# Forever reference data without a stated license (see reference/forever/README.md)
+reference/forever/raw/sshillyer-*
+reference/forever/classes/
+reference/forever/spells.tsv
+
+# Guild-private: the Discord blacklist and anything built from it
+discord list*
+SupGuildBlacklist/SeedData.lua
+releases/

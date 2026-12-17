@@ -1,0 +1,10 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+	<Script file="LibStub\LibStub.lua"/>
+	<Include file="CallbackHandler-1.0\CallbackHandler-1.0.xml"/>
+	<Script file="LibDataBroker-1.1\LibDataBroker-1.1.lua"/>
+	<Include file="AceGUI-3.0\AceGUI-3.0.xml"/>
+	<Include file="AceConfig-3.0\AceConfig-3.0.xml"/>
+	<Include file="AceComm-3.0\AceComm-3.0.xml"/>
+	<Script file="LibSerialize\LibSerialize.lua"/>
+	<Script file="LibDeflate\LibDeflate.lua"/>
+</Ui>

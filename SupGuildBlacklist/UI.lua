@@ -1,0 +1,412 @@
+-- UI: the blacklist window, right-click "Blacklist" on players, and slash commands.
+local ADDON, ns = ...
+
+local D = ns.Data
+local UI = {}
+ns.UI = UI
+
+local frame, targetList, historyList, nameBox, reasonBox, searchBox, filters, header, absolveBtn, countText
+local selected
+
+---------------------------------------------------------------- popups
+
+local function popupReason(dialog)
+    local eb = dialog.EditBox or dialog.editBox
+    return eb and eb:GetText() or ""
+end
+
+local TEST_TAG = "[TEST, not shared, gone in 5 min] "
+
+local function report(name, reason, warn, test)
+    local e, err = ns.Report(name, reason, warn, test)
+    if not e then ns.Print("|cffff4040Not added:|r %s", err); return end
+    ns.Print("%s%s |cffffffff%s|r: %s", test and TEST_TAG or "",
+        e.s == "warn" and "Warning added on" or "Blacklisted", D.Display(e.t), e.r)
+    selected = e.t
+    UI.Refresh()
+end
+
+local function absolve(name, reason, ref, test)
+    local e, err = ns.Absolve(name, reason, ref, test)
+    if not e then ns.Print("|cffff4040Not absolved:|r %s", err); return end
+    ns.Print("%s%s |cffffffff%s|r: %s", e.temp and TEST_TAG or "", ref and "Undid a report of" or "Absolved", D.Display(e.t), e.r)
+    UI.Refresh()
+end
+
+local function definePopups()
+    StaticPopupDialogs["SGBL_REPORT"] = {
+        text = "%s\nReason:", button1 = "Confirm", button2 = CANCEL or "Cancel",
+        hasEditBox = true, maxLetters = 250, editBoxWidth = 260,
+        OnAccept = function(self, data) report(data.name, popupReason(self), data.warn) end,
+        EditBoxOnEnterPressed = function(eb)
+            local p = eb:GetParent(); report(p.data.name, eb:GetText(), p.data.warn); p:Hide()
+        end,
+        EditBoxOnEscapePressed = function(eb) eb:GetParent():Hide() end,
+        timeout = 0, whileDead = true, hideOnEscape = true,
+    }
+    StaticPopupDialogs["SGBL_ABSOLVE"] = {
+        text = "%s\nReason (kept in the history):", button1 = "Confirm", button2 = CANCEL or "Cancel",
+        hasEditBox = true, maxLetters = 250, editBoxWidth = 260,
+        OnAccept = function(self, data) absolve(data.name, popupReason(self), data.ref) end,
+        EditBoxOnEnterPressed = function(eb)
+            local p = eb:GetParent(); absolve(p.data.name, eb:GetText(), p.data.ref); p:Hide()
+        end,
+        EditBoxOnEscapePressed = function(eb) eb:GetParent():Hide() end,
+        timeout = 0, whileDead = true, hideOnEscape = true,
+    }
+end
+
+function UI.AskReport(name, warn)
+    local key = D.Key(name)
+    if not key then return end
+    if D.NoSurname(key) then warn = true end
+    local text = (warn and "Add a warning on " or "Blacklist ") .. D.Display(key) .. "?"
+    if D.NoSurname(key) then text = text .. "\n|cffffa000No surname: this will be a warning, not a ban.|r" end
+    StaticPopup_Show("SGBL_REPORT", text, nil, { name = key, warn = warn })
+end
+
+function UI.AskAbsolve(name, ref)
+    local text = ref and ("Undo this report of " .. D.Display(name) .. "?") or ("Absolve " .. D.Display(name) .. "?")
+    StaticPopup_Show("SGBL_ABSOLVE", text, nil, { name = name, ref = ref })
+end
+
+---------------------------------------------------------------- window
+
+local function makeList(parent, rowHeight, init)
+    local box = CreateFrame("Frame", nil, parent, "WowScrollBoxList")
+    local bar = CreateFrame("EventFrame", nil, parent, "MinimalScrollBar")
+    bar:SetPoint("TOPLEFT", box, "TOPRIGHT", 4, 0)
+    bar:SetPoint("BOTTOMLEFT", box, "BOTTOMRIGHT", 4, 0)
+    local view = CreateScrollBoxListLinearView()
+    view:SetElementExtent(rowHeight)
+    view:SetElementInitializer("Button", init)
+    ScrollUtil.InitScrollBoxListWithScrollBar(box, bar, view)
+    return box
+end
+
+local function editBox(parent, width, label)
+    local eb = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
+    eb:SetSize(width, 22)
+    eb:SetAutoFocus(false)
+    local fs = eb:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("BOTTOMLEFT", eb, "TOPLEFT", -4, 2)
+    fs:SetText(label)
+    return eb
+end
+
+local function button(parent, width, text, onClick)
+    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    b:SetSize(width, 22)
+    b:SetText(text)
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
+local function initTargetRow(row, item)
+    if not row.text then
+        row.hl = row:CreateTexture(nil, "BACKGROUND")
+        row.hl:SetAllPoints()
+        row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        row.text:SetPoint("TOPLEFT", 4, -3)
+        row.text:SetPoint("TOPRIGHT", -74, -3)
+        row.text:SetJustifyH("LEFT")
+        row.date = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        row.date:SetPoint("TOPRIGHT", -4, -4)
+        row.reason = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        row.reason:SetPoint("BOTTOMLEFT", 4, 4)
+        row.reason:SetPoint("BOTTOMRIGHT", -4, 4)
+        row.reason:SetJustifyH("LEFT")
+        row.reason:SetWordWrap(false)
+        row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+    end
+    local status = item.banned and "|cffff4040banned|r" or item.active > 0 and "|cffffa000warning|r"
+        or "|cff40ff40absolved|r"
+    row.text:SetText(string.format("%s  %s", D.Display(item.key), status))
+    row.date:SetText(date("%Y-%m-%d", item.last.at))
+    -- latest reason that matters: the ban, else the warning, else why they were absolved
+    local open = D.ActiveReports(item.key)
+    local shown = D.LatestBan(open) or open[#open] or item.last
+    local n = #open > 1 and string.format("(%d) ", #open) or ""
+    row.reason:SetText(n .. shown.r)
+    row.hl:SetColorTexture(1, 1, 1, item.key == selected and 0.15 or 0)
+    row:SetScript("OnClick", function() selected = item.key; UI.Refresh() end)
+end
+
+local function initHistoryRow(row, e)
+    if not row.text then
+        row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        row.text:SetPoint("TOPLEFT", 4, -2)
+        row.text:SetPoint("BOTTOMRIGHT", -56, 2)
+        row.text:SetJustifyH("LEFT")
+        row.text:SetJustifyV("TOP")
+        row.text:SetWordWrap(true)
+        row.undo = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        row.undo:SetSize(50, 18)
+        row.undo:SetPoint("TOPRIGHT", -2, -2)
+        row.undo:SetText("Undo")
+    end
+    local what
+    if e.k == "report" then
+        local label = e.s == "warn" and "WARNING" or "BAN"
+        what = D.IsOpen(e) and ((e.s == "warn" and "|cffffa000" or "|cffff4040") .. label .. "|r")
+            or ("|cff999999" .. label:lower() .. " (cleared)|r")
+    elseif e.ref then
+        what = "|cff40ff40UNDO REPORT|r"
+    else
+        what = "|cff40ff40ABSOLVED|r"
+    end
+    if e.temp then what = "|cff00ccff[TEST]|r " .. what end
+    row.text:SetText(string.format("|cffaaaaaa%s|r %s by |cffffd100%s|r\n%s",
+        ns.Util.FormatTime(e.at), what, D.Display(e.by), e.r))
+    local canUndo = e.k == "report" and D.IsOpen(e)
+    row.undo:SetShown(canUndo)
+    row.undo:SetScript("OnClick", function() UI.AskAbsolve(e.t, e.id) end)
+end
+
+local function build()
+    frame = CreateFrame("Frame", "SupGuildBlacklistFrame", UIParent, "BasicFrameTemplateWithInset")
+    frame:SetSize(780, 520)
+    frame:SetPoint("CENTER")
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+    frame:SetFrameStrata("HIGH")
+    frame.TitleText:SetText("Guild Blacklist")
+    tinsert(UISpecialFrames, "SupGuildBlacklistFrame")
+
+    -- add row
+    nameBox = editBox(frame, 170, "Player (Name or Name Surname)")
+    nameBox:SetPoint("TOPLEFT", 20, -50)
+    reasonBox = editBox(frame, 230, "Reason")
+    reasonBox:SetPoint("LEFT", nameBox, "RIGHT", 12, 0)
+    local function add(warn)
+        local name = nameBox:GetText()
+        if not D.Key(name) then ns.Print("Enter a player name."); return end
+        report(name, reasonBox:GetText(), warn)
+        nameBox:SetText(""); reasonBox:SetText("")
+        nameBox:ClearFocus(); reasonBox:ClearFocus()
+    end
+    nameBox:SetScript("OnEnterPressed", function() reasonBox:SetFocus() end)
+    nameBox:SetScript("OnTabPressed", function() reasonBox:SetFocus() end)
+    reasonBox:SetScript("OnEnterPressed", function() add(false) end)
+    reasonBox:SetScript("OnTabPressed", function() nameBox:SetFocus() end)
+    local addBtn = button(frame, 70, "Blacklist", function() add(false) end)
+    addBtn:SetPoint("LEFT", reasonBox, "RIGHT", 8, 0)
+    local warnBtn = button(frame, 60, "Warn", function() add(true) end)
+    warnBtn:SetPoint("LEFT", addBtn, "RIGHT", 4, 0)
+    addBtn = warnBtn
+    local tgtBtn = button(frame, 80, "Use target", function()
+        local name = UnitExists("target") and UnitIsPlayer("target") and ns.Util.FullName("target")
+        if name then nameBox:SetText(D.Display(name)); reasonBox:SetFocus() else ns.Print("Target a player first.") end
+    end)
+    tgtBtn:SetPoint("LEFT", addBtn, "RIGHT", 4, 0)
+
+    -- filter row
+    searchBox = editBox(frame, 170, "Search")
+    searchBox:SetPoint("TOPLEFT", nameBox, "BOTTOMLEFT", 0, -26)
+    searchBox:SetScript("OnTextChanged", function() UI.Refresh() end)
+    searchBox:SetScript("OnEnterPressed", searchBox.ClearFocus)
+    filters = {}
+    local prev = searchBox
+    for _, f in ipairs({ { "bans", "|cffff4040Bans|r", true }, { "warns", "|cffffa000Warnings|r", true },
+        { "absolved", "|cff40ff40Absolved|r", false } }) do
+        local cb = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
+        cb:SetSize(24, 24)
+        cb:SetPoint("LEFT", prev, "RIGHT", prev == searchBox and 10 or 64, 0)
+        cb:SetChecked(f[3])
+        cb:SetScript("OnClick", function() UI.Refresh() end)
+        local t = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        t:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+        t:SetText(f[2])
+        filters[f[1]] = cb
+        prev = cb
+    end
+    countText = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    countText:SetPoint("TOPRIGHT", -20, -106)
+
+    -- lists
+    targetList = makeList(frame, 36, initTargetRow)
+    targetList:SetPoint("TOPLEFT", searchBox, "BOTTOMLEFT", -6, -10)
+    targetList:SetPoint("BOTTOMLEFT", 14, 14)
+    targetList:SetWidth(320)
+
+    header = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    header:SetPoint("TOPLEFT", targetList, "TOPRIGHT", 24, 0)
+    header:SetJustifyH("LEFT")
+    absolveBtn = button(frame, 110, "Absolve player", function()
+        if selected then UI.AskAbsolve(selected) end
+    end)
+    absolveBtn:SetPoint("TOPRIGHT", -34, -128)
+    local againBtn = button(frame, 90, "Report again", function() if selected then UI.AskReport(selected) end end)
+    againBtn:SetPoint("RIGHT", absolveBtn, "LEFT", -4, 0)
+    frame.againBtn = againBtn
+
+    historyList = makeList(frame, 40, initHistoryRow)
+    historyList:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -16)
+    historyList:SetPoint("BOTTOMRIGHT", -34, 14)
+
+    frame:SetScript("OnShow", function() UI.Refresh() end)
+end
+
+function UI.Refresh()
+    if not frame or not frame:IsShown() then return end
+    local filter = (searchBox:GetText() or ""):lower()
+    local items, bans, warns = {}, 0, 0
+    for _, t in ipairs(D.Targets()) do
+        local kind = t.banned and "bans" or t.active > 0 and "warns" or "absolved"
+        if kind == "bans" then bans = bans + 1 elseif kind == "warns" then warns = warns + 1 end
+        if filters[kind]:GetChecked() and (filter == "" or t.key:lower():find(filter, 1, true)
+            or t.last.r:lower():find(filter, 1, true)) then
+            items[#items + 1] = t
+        end
+    end
+    table.sort(items, function(a, b) return a.last.at > b.last.at end)
+    targetList:SetDataProvider(CreateDataProvider(items), ScrollBoxConstants.RetainScrollPosition)
+    countText:SetText(string.format("%d bans, %d warnings, %d entries", bans, warns, D.Count()))
+
+    local hist = {}
+    if selected then
+        local h = D.History(selected)
+        for i = #h, 1, -1 do hist[#hist + 1] = h[i] end -- newest first
+        local open = D.ActiveReports(selected)
+        local n = #open
+        header:SetText(D.Display(selected) .. (D.LatestBan(open) and "  |cffff4040blacklisted|r"
+            or n > 0 and "  |cffffa000warning|r" or "  |cff40ff40clear|r"))
+        absolveBtn:SetEnabled(n > 0)
+        frame.againBtn:Enable()
+    else
+        header:SetText("Select a player")
+        absolveBtn:Disable()
+        frame.againBtn:Disable()
+    end
+    historyList:SetDataProvider(CreateDataProvider(hist), ScrollBoxConstants.RetainScrollPosition)
+end
+
+function UI.Toggle()
+    if not frame then build() end
+    frame:SetShown(not frame:IsShown())
+end
+
+function UI.Open(name)
+    if not frame then build() end
+    if name then selected = D.Lookup(name) or D.Key(name); filters.absolved:SetChecked(true) end
+    frame:Show()
+    UI.Refresh()
+end
+
+---------------------------------------------------------------- right-click menu on players
+
+local MENUS = { "MENU_UNIT_PLAYER", "MENU_UNIT_ENEMY_PLAYER", "MENU_UNIT_PARTY", "MENU_UNIT_RAID_PLAYER",
+    "MENU_UNIT_FRIEND", "MENU_UNIT_TARGET", "MENU_UNIT_FOCUS", "MENU_UNIT_COMMUNITIES_GUILD_MEMBER" }
+
+local function addMenu(_, root, ctx)
+    if not ctx or type(ctx.name) ~= "string" then return end
+    local name = ctx.server and ctx.server ~= "" and (ctx.name .. "-" .. ctx.server) or ctx.name
+    if ctx.unit then name = ns.Util.FullName(ctx.unit) or name end
+    root:CreateDivider()
+    root:CreateTitle("Guild Blacklist")
+    if D.IsListed(name) then
+        root:CreateButton("Show blacklist entry", function() UI.Open(name) end)
+        root:CreateButton("Absolve", function() UI.AskAbsolve((D.Lookup(name))) end)
+    end
+    if not D.IsBanned(name) then
+        root:CreateButton("Blacklist...", function() UI.AskReport(name) end)
+        root:CreateButton("Warn...", function() UI.AskReport(name, true) end)
+    end
+end
+
+---------------------------------------------------------------- slash
+
+local HELP = {
+    "/gban <reason> - blacklist your target (black name + popup)",
+    "/gwarn <reason> - add a warning on your target (popup only)",
+    "/gabsolve [reason] - absolve your target (history is kept)",
+    "dev: /gbantest /gwarntest /gabsolvetest - same, local only, removed after 5 minutes",
+    "/sgbl - open the window",
+    "/sgbl add <Name or Name-Surname> <reason> - blacklist a player",
+    "/sgbl target [reason] - blacklist your target",
+    "/sgbl absolve <Name or Name-Surname> [reason] - clear a player (history is kept)",
+    "/sgbl check <name> - show a player's status",
+    "/sgbl sync - ask the guild for missing entries",
+    "/sgbl minimap - show or hide the minimap button",
+}
+
+local function slash(msg)
+    local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
+    cmd = cmd:lower()
+    if cmd == "" or cmd == "show" then
+        UI.Toggle()
+    elseif cmd == "add" then
+        local name, reason = rest:match("^(%S+)%s*(.*)$")
+        if not name then ns.Print("Usage: /sgbl add <name> <reason>"); return end
+        report(name, reason)
+    elseif cmd == "target" then
+        local name = UnitExists("target") and UnitIsPlayer("target") and ns.Util.FullName("target")
+        if not name then ns.Print("Target a player first."); return end
+        report(name, rest)
+    elseif cmd == "absolve" then
+        local name, reason = rest:match("^(%S+)%s*(.*)$")
+        if not name then ns.Print("Usage: /sgbl absolve <name> [reason]"); return end
+        absolve(name, reason)
+    elseif cmd == "check" then
+        local key, active = D.Lookup(rest)
+        if not key then ns.Print("%s is not blacklisted.", rest); return end
+        ns.Print("%s is blacklisted (%d report%s):", D.Display(key), #active, #active == 1 and "" or "s")
+        for _, e in ipairs(active) do
+            ns.Print("  %s %s - %s", ns.Util.FormatTime(e.at), D.Display(e.by), e.r)
+        end
+    elseif cmd == "minimap" then
+        ns.Minimap.Toggle()
+    elseif cmd == "sync" then
+        ns.Sync.Hello()
+        ns.Print("Asked the guild for missing entries (%s).", D.Hash())
+    else
+        for _, l in ipairs(HELP) do ns.Print(l) end
+    end
+end
+
+ns:On("ID_LOADED", function()
+    SLASH_SUPGUILDBLACKLIST1, SLASH_SUPGUILDBLACKLIST2 = "/sgbl", "/blacklist"
+    SlashCmdList.SUPGUILDBLACKLIST = slash
+    -- target commands: /gban /gwarn /gabsolve, and in developer installs their *test variants
+    local function onTarget(cmd, action)
+        return function(reason)
+            local name = UnitExists("target") and UnitIsPlayer("target") and ns.Util.FullName("target")
+            if not name then ns.Print("Target a player first: /%s <reason>", cmd); return end
+            action(name, reason)
+        end
+    end
+    local cmds = {
+        gban = function(n, r) report(n, r, false) end,
+        gwarn = function(n, r) report(n, r, true) end,
+        gabsolve = function(n, r) absolve(n, r) end,
+    }
+    if ns.devInstall or ns.build == "dev" then
+        cmds.gbantest = function(n, r) report(n, r, false, true) end
+        cmds.gwarntest = function(n, r) report(n, r, true, true) end
+        cmds.gabsolvetest = function(n, r) absolve(n, r, nil, true) end
+    end
+    UI.Cmd = {}
+    for cmd, action in pairs(cmds) do
+        local id = "SUPGUILDBLACKLIST_" .. cmd:upper()
+        _G["SLASH_" .. id .. "1"] = "/" .. cmd
+        SlashCmdList[id] = onTarget(cmd, action)
+        UI.Cmd[cmd] = SlashCmdList[id]
+    end
+    UI.Ban, UI.Warn = UI.Cmd.gban, UI.Cmd.gwarn
+    UI.Slash = slash
+    if StaticPopupDialogs then definePopups() end
+    if Menu and Menu.ModifyMenu then
+        for _, m in ipairs(MENUS) do Menu.ModifyMenu(m, addMenu) end
+    end
+    D.OnChange(function() UI.Refresh() end)
+    local ldb = LibStub("LibDataBroker-1.1", true)
+    if ldb then
+        ldb:NewDataObject(ADDON, {
+            type = "launcher", text = "Blacklist", icon = "Interface\\Icons\\Ability_Rogue_Disguise",
+            OnClick = function() UI.Toggle() end,
+        })
+    end
+end)

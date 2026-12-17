@@ -1,0 +1,19 @@
+## Interface: 16001
+## Title: SupGuildBlacklist
+## Notes: Shared guild blacklist: synced with guildmates, names shown in black, full history.
+## Version: 0.2.0
+## Author: elgrekosolutions-create
+## SavedVariables: SupGuildBlacklistDB
+## SavedVariablesPerCharacter: SupGuildBlacklistCharDB
+
+Libs\embeds.xml
+Core.lua
+Build.lua
+Util\Secret.lua
+Data.lua
+Sync.lua
+SeedData.lua
+Seed.lua
+Mark.lua
+UI.lua
+Minimap.lua

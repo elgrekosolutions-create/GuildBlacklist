@@ -1,0 +1,12 @@
+## Interface: 16001
+## Title: AddonName
+## Notes: TODO
+## Version: 0.1.0
+## Author: elgrekosolutions-create
+## SavedVariables: AddonNameDB
+## SavedVariablesPerCharacter: AddonNameCharDB
+
+Libs\embeds.xml
+Core.lua
+Build.lua
+Util\Secret.lua

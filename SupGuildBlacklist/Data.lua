@@ -1,0 +1,271 @@
+-- Data: the shared blacklist as an append-only log of entries. Nothing is ever deleted.
+--   report  : { id, k = "report",  t = target, by = reporter, r = reason, at = epoch, s = "warn" or nil }
+--             s = "warn": a warning only (popup, no black name); nil: a ban (blacklist).
+--   absolve : { id, k = "absolve", t = target, by = who,      r = reason, at = epoch, ref = reportId or nil }
+-- An absolve with ref clears that one report; without ref it clears every report of the target made
+-- at or before it. A later report blacklists the player again. Merging two logs is a union by id,
+-- so sync can never conflict. No WoW globals here (tested offline).
+local _, ns = ...
+
+local D = {}
+ns.Data = D
+
+local MAX_NAME, MAX_REASON = 60, 250
+D.NO_REASON = "No reason given"
+-- Reports without a surname could be anyone with that first name: they are only warnings, and say so.
+D.NO_SURNAME = "Surname missing, so this match is not certain."
+
+--- A name without a surname ("Jack", not "Jack-Smith").
+function D.NoSurname(key) return key ~= nil and not key:find("-", 1, true) end
+
+--- Reason for a report on target key: no-surname reports start with the uncertainty note.
+function D.ReportReason(key, reason)
+    reason = D.Reason(reason)
+    if D.NoSurname(key) and reason:sub(1, #D.NO_SURNAME) ~= D.NO_SURNAME then
+        reason = (D.NO_SURNAME .. " " .. reason):sub(1, MAX_REASON)
+    end
+    return reason
+end
+
+local entries = {}      -- [id] = entry (the SavedVariables table, set by D.Attach)
+local byTarget = {}     -- [key] = { entries sorted by time }
+local hashCache, countCache
+local listeners = {}
+
+local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+
+local function capWord(w)
+    local first = w:sub(1, 1)
+    if first:byte() and first:byte() < 128 then return first:upper() .. w:sub(2):lower() end
+    return w -- leave names that start with an accented letter alone (byte-level upper is unsafe)
+end
+
+--- "jack smith" / "Jack-Smith" / "JACK" -> "Jack-Smith" / "Jack". nil when empty.
+function D.Key(name)
+    if type(name) ~= "string" then return nil end
+    name = trim(name):gsub("%s+", "-")
+    if name == "" then return nil end
+    local first, rest = name:match("^([^-]+)%-?(.*)$")
+    if not first then return nil end
+    rest = rest:gsub("%-", "")
+    if rest == "" then return capWord(first) end
+    return capWord(first) .. "-" .. capWord(rest)
+end
+
+--- "Jack-Smith" -> "Jack"
+function D.Short(key) return key and key:match("^[^-]+") end
+
+--- "Jack-Smith" -> "Jack Smith" (how the game wants names for /target, whisper, invite)
+function D.Display(key) return key and (key:gsub("%-", " ")) end
+
+function D.Reason(r)
+    r = type(r) == "string" and trim(r) or ""
+    if r == "" then return D.NO_REASON end
+    return r:sub(1, MAX_REASON)
+end
+
+local function valid(e)
+    if type(e) ~= "table" or type(e.id) ~= "string" or #e.id > 120 then return false end
+    if e.k ~= "report" and e.k ~= "absolve" then return false end
+    if type(e.t) ~= "string" or e.t == "" or #e.t > MAX_NAME then return false end
+    if type(e.by) ~= "string" or e.by == "" or #e.by > MAX_NAME then return false end
+    if type(e.r) ~= "string" or #e.r > MAX_REASON then return false end
+    if type(e.at) ~= "number" then return false end
+    if e.ref ~= nil and type(e.ref) ~= "string" then return false end
+    if e.s ~= nil and e.s ~= "warn" then return false end
+    return true
+end
+D.Valid = valid
+
+local function sortByTime(a, b)
+    if a.at ~= b.at then return a.at < b.at end
+    if a.k ~= b.k then return a.k == "report" end -- same second: report first, so an absolve covers it
+    return a.id < b.id
+end
+
+local function index(e)
+    local list = byTarget[e.t]
+    if not list then list = {}; byTarget[e.t] = list end
+    list[#list + 1] = e
+    table.sort(list, sortByTime)
+end
+
+--- Bind to the SavedVariables table and build the index.
+function D.Attach(store)
+    entries = store
+    wipe(byTarget)
+    for id, e in pairs(entries) do
+        if valid(e) and e.id == id then index(e) else entries[id] = nil end
+    end
+    hashCache, countCache = nil, nil
+end
+
+function D.OnChange(fn) listeners[#listeners + 1] = fn end
+local function changed(list)
+    hashCache, countCache = nil, nil
+    for i = 1, #listeners do listeners[i](list) end
+end
+
+--- Insert entries we do not have yet. Returns the list of new ones (empty when nothing changed).
+function D.Merge(list, silent)
+    local added = {}
+    for i = 1, #list do
+        local e = list[i]
+        if valid(e) and not entries[e.id] then
+            local copy = { id = e.id, k = e.k, t = D.Key(e.t), by = D.Key(e.by), r = D.Reason(e.r), at = e.at, ref = e.ref,
+                s = e.k == "report" and e.s or nil }
+            if copy.k == "report" and D.NoSurname(copy.t) then copy.s = "warn" end -- never a ban without a surname
+            if copy.t and copy.by then
+                entries[copy.id] = copy
+                index(copy)
+                added[#added + 1] = copy
+            end
+        end
+    end
+    if #added > 0 and not silent then changed(added) end
+    return added
+end
+
+local seq = 0
+function D.NewId(by, at)
+    seq = seq + 1
+    return string.format("%s#%d#%d%03d", by, at, math.random(0, 99999), seq % 1000)
+end
+
+--- Build a new entry (not stored). kind = "report" | "absolve".
+function D.Make(kind, target, by, reason, at, ref, severity)
+    local t, b = D.Key(target), D.Key(by)
+    if not t or not b then return nil, "missing name" end
+    if #t > MAX_NAME then return nil, "name too long" end
+    -- keep a player's history strictly ordered even when two actions happen in the same second
+    local list = byTarget[t]
+    if list and #list > 0 and list[#list].at >= at then at = list[#list].at + 1 end
+    local r = kind == "report" and D.ReportReason(t, reason) or D.Reason(reason)
+    if kind == "report" and D.NoSurname(t) then severity = "warn" end
+    return { id = D.NewId(b, at), k = kind, t = t, by = b, r = r, at = at, ref = ref, s = severity }
+end
+
+-- Test entries (developer /gbantest etc.): in memory only, never synced or saved, removed after a while.
+local temp = {}
+
+function D.Get(id) return entries[id] or temp[id] end
+
+--- Only real (shared) entries: what sync may send.
+function D.GetShared(id) return entries[id] end
+
+function D.AddTemp(e)
+    if not valid(e) or entries[e.id] or temp[e.id] then return nil end
+    e.temp = true
+    temp[e.id] = e
+    index(e)
+    changed({ e })
+    return e
+end
+
+function D.RemoveTemp(id)
+    local e = temp[id]
+    if not e then return end
+    temp[id] = nil
+    local list = byTarget[e.t]
+    for i = #list, 1, -1 do if list[i] == e then table.remove(list, i) end end
+    if #list == 0 then byTarget[e.t] = nil end
+    changed({})
+end
+
+--- Full history of one target (oldest first), or an empty table.
+function D.History(key) return byTarget[key] or {} end
+
+--- Reports of a target still in force: { report, ... } (oldest first).
+function D.ActiveReports(key)
+    local list = byTarget[key]
+    if not list then return {} end
+    local open, order = {}, {}
+    for i = 1, #list do
+        local e = list[i]
+        if e.k == "report" then
+            open[e.id] = e; order[#order + 1] = e
+        elseif e.ref then
+            open[e.ref] = nil
+        else
+            wipe(open)
+        end
+    end
+    local out = {}
+    for i = 1, #order do if open[order[i].id] then out[#out + 1] = order[i] end end
+    return out
+end
+
+--- Is a report still in force (not absolved)?
+function D.IsOpen(report)
+    local active = D.ActiveReports(report.t)
+    for i = 1, #active do if active[i].id == report.id then return true end end
+    return false
+end
+
+--- Latest active ban (not warning) among active reports, or nil.
+function D.LatestBan(active)
+    for i = #active, 1, -1 do if active[i].s ~= "warn" then return active[i] end end
+end
+
+--- Look a player up. Entries saved without a surname match any surname.
+--- Returns the key holding active reports (bans or warnings), those reports, and whether any is a ban; or nil.
+function D.Lookup(name)
+    local key = D.Key(name)
+    if not key then return nil end
+    local active = D.ActiveReports(key)
+    if #active > 0 then return key, active, D.LatestBan(active) ~= nil end
+    local short = D.Short(key)
+    if short ~= key then
+        active = D.ActiveReports(short)
+        if #active > 0 then return short, active, D.LatestBan(active) ~= nil end
+    end
+    return nil
+end
+
+--- Has any active report (ban or warning).
+function D.IsListed(name) return D.Lookup(name) ~= nil end
+
+--- Has an active ban (black name).
+function D.IsBanned(name) local _, _, banned = D.Lookup(name); return banned == true end
+
+--- Every target with a summary, for lists: { key, active = n, reports = n, last = entry }
+function D.Targets()
+    local out = {}
+    for key, list in pairs(byTarget) do
+        local reports = 0
+        for i = 1, #list do if list[i].k == "report" then reports = reports + 1 end end
+        local active = D.ActiveReports(key)
+        out[#out + 1] = { key = key, active = #active, banned = D.LatestBan(active) ~= nil, reports = reports,
+            last = list[#list] }
+    end
+    return out
+end
+
+function D.Count()
+    if not countCache then
+        local n = 0
+        for _ in pairs(entries) do n = n + 1 end
+        countCache = n
+    end
+    return countCache
+end
+
+function D.Ids()
+    local ids = {}
+    for id in pairs(entries) do ids[#ids + 1] = id end
+    table.sort(ids)
+    return ids
+end
+
+--- Order-independent fingerprint of the whole log (equal logs => equal hash).
+function D.Hash()
+    if hashCache then return hashCache end
+    local h = 0
+    for id in pairs(entries) do
+        local x = 5381
+        for i = 1, #id do x = (x * 33 + id:byte(i)) % 4294967296 end
+        h = (h + x) % 4294967296
+    end
+    hashCache = string.format("%08x:%d", h, D.Count())
+    return hashCache
+end
