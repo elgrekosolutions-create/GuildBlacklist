@@ -1,7 +1,7 @@
 # SupGuildBlacklist changelog
 
-
 ## Unreleased
+
 ## 0.4.0
 - Right-click the minimap button for options; the list window has an Options button.
 - The Undo button only shows on your own reports (others are cleared with Absolve player).
