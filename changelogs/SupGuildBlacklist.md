@@ -1,5 +1,7 @@
 # SupGuildBlacklist changelog
 
+## Unreleased
+
 ## 0.3.0
 - Guild members can never be blacklisted or warned: every ban and warning checks the current guild list (a name without a surname is refused if any member has that first name).
 - Players who join the guild are no longer shown as blacklisted (no black name, tooltip line or popup); their history is kept.
