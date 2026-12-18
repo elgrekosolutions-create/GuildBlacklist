@@ -1,5 +1,7 @@
 # SupGuildBlacklist changelog
 
+## Unreleased
+
 ## 0.4.2
 - History entries in the list window show the full reason (no more cut-off text) in a larger, easier to read font.
 
