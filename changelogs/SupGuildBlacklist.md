@@ -1,5 +1,7 @@
 # SupGuildBlacklist changelog
 
+## Unreleased
+
 ## 0.5.0
 - The minimap button (and /sgbl) now opens the list window on the first click.
 - Faster, lighter guild sync: guildmates compare their lists by year, month and day and only exchange what differs. Works alongside older versions.
