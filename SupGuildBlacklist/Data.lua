@@ -60,6 +60,7 @@ function D.Display(key) return key and (key:gsub("%-", " ")) end
 
 function D.Reason(r)
     r = type(r) == "string" and trim(r) or ""
+    r = trim(r:gsub("|", "")) -- no chat escape codes (links, textures, colours) from anyone
     if r == "" then return D.NO_REASON end
     return r:sub(1, MAX_REASON)
 end
@@ -73,6 +74,8 @@ local function valid(e)
     if type(e.at) ~= "number" then return false end
     if e.ref ~= nil and type(e.ref) ~= "string" then return false end
     if e.s ~= nil and e.s ~= "warn" then return false end
+    if e.t:find("|", 1, true) or e.by:find("|", 1, true) or e.id:find("|", 1, true) then return false end
+    if e.ref and (#e.ref > 120 or e.ref:find("|", 1, true)) then return false end
     return true
 end
 D.Valid = valid
@@ -90,19 +93,72 @@ local function index(e)
     table.sort(list, sortByTime)
 end
 
+-- Fingerprints for sync, kept up to date as entries arrive (never recomputed over the whole log).
+-- Ids fall into BUCKETS buckets; two logs with equal bucket sums hold the same ids (with near certainty).
+D.BUCKETS = 256
+local bucketSum, bucketCount, total = {}, {}, 0
+local function idHash(id)
+    local x = 5381
+    for i = 1, #id do x = (x * 33 + id:byte(i)) % 4294967296 end
+    return x
+end
+D.IdHash = idHash
+function D.Bucket(id) return idHash(id) % D.BUCKETS + 1 end
+local function resetSums()
+    total = 0
+    for b = 1, D.BUCKETS do bucketSum[b], bucketCount[b] = 0, 0 end
+end
+resetSums()
+local function addSum(id)
+    local x = idHash(id)
+    local b = x % D.BUCKETS + 1
+    bucketSum[b] = (bucketSum[b] + x) % 4294967296
+    bucketCount[b] = bucketCount[b] + 1
+    total = (total + x) % 4294967296
+end
+
 --- Bind to the SavedVariables table and build the index.
 function D.Attach(store)
     entries = store
     wipe(byTarget)
+    resetSums()
+    local lists = {}
     for id, e in pairs(entries) do
-        if valid(e) and e.id == id then index(e) else entries[id] = nil end
+        if valid(e) and e.id == id then
+            local list = byTarget[e.t]
+            if not list then list = {}; byTarget[e.t] = list; lists[#lists + 1] = list end
+            list[#list + 1] = e
+            addSum(id)
+        else
+            entries[id] = nil
+        end
     end
+    for i = 1, #lists do table.sort(lists[i], sortByTime) end -- once per player, not per entry
     hashCache, countCache = nil, nil
 end
 
+--- { "sum:count", ... } per bucket: what a peer compares to find which buckets differ.
+function D.Buckets()
+    local out = {}
+    for b = 1, D.BUCKETS do out[b] = bucketCount[b] > 0 and (bucketSum[b] .. ":" .. bucketCount[b]) or 0 end
+    return out
+end
+
+--- Our shared ids in the given buckets: { [bucket] = { id, ... } }.
+function D.IdsIn(buckets)
+    local want, out = {}, {}
+    for i = 1, #buckets do want[buckets[i]] = true; out[buckets[i]] = {} end
+    for id in pairs(entries) do
+        local b = D.Bucket(id)
+        if want[b] then local l = out[b]; l[#l + 1] = id end
+    end
+    return out
+end
+
 function D.OnChange(fn) listeners[#listeners + 1] = fn end
+--- Tell listeners after silent merges (bulk sync).
+function D.Notify() for i = 1, #listeners do listeners[i]({}) end end
 local function changed(list)
-    hashCache, countCache = nil, nil
     for i = 1, #listeners do listeners[i](list) end
 end
 
@@ -117,6 +173,8 @@ function D.Merge(list, silent)
             if copy.k == "report" and D.NoSurname(copy.t) then copy.s = "warn" end -- never a ban without a surname
             if copy.t and copy.by then
                 entries[copy.id] = copy
+                addSum(copy.id)
+                hashCache, countCache = nil, nil
                 index(copy)
                 added[#added + 1] = copy
             end
@@ -124,6 +182,24 @@ function D.Merge(list, silent)
     end
     if #added > 0 and not silent then changed(added) end
     return added
+end
+
+--- Extra checks for entries received from other players (on top of the basic shape check).
+--- Returns true, or false and why.
+D.MIN_TIME = 1704067200 -- 2024-01-01: nothing real is older
+function D.ValidRemote(e, now)
+    if not valid(e) then return false, "malformed" end
+    if e.at ~= e.at or e.at < D.MIN_TIME or e.at > now + 600 then return false, "bad time" end
+    local t, by = D.Key(e.t), D.Key(e.by)
+    if not t or not by then return false, "bad name" end
+    if t == by or D.Short(t) == D.Short(by) and D.NoSurname(t) then return false, "self report" end
+    -- ids are "<author>#..."; the seed list is built in, so nobody needs to send it
+    if e.id:sub(1, #by + 1) ~= by .. "#" then return false, "id does not match author" end
+    if e.k == "absolve" and e.ref then
+        local r = D.Get(e.ref)
+        if r and (r.k ~= "report" or r.t ~= t) then return false, "absolve for another player" end
+    end
+    return true
 end
 
 local seq = 0
@@ -259,13 +335,6 @@ end
 
 --- Order-independent fingerprint of the whole log (equal logs => equal hash).
 function D.Hash()
-    if hashCache then return hashCache end
-    local h = 0
-    for id in pairs(entries) do
-        local x = 5381
-        for i = 1, #id do x = (x * 33 + id:byte(i)) % 4294967296 end
-        h = (h + x) % 4294967296
-    end
-    hashCache = string.format("%08x:%d", h, D.Count())
+    if not hashCache then hashCache = string.format("%08x:%d", total, D.Count()) end
     return hashCache
 end

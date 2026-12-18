@@ -401,7 +401,13 @@ ns:On("ID_LOADED", function()
     if Menu and Menu.ModifyMenu then
         for _, m in ipairs(MENUS) do Menu.ModifyMenu(m, addMenu) end
     end
-    D.OnChange(function() UI.Refresh() end)
+    -- batch refreshes: a burst of changes (sync) redraws the window once
+    local due = false
+    D.OnChange(function()
+        if due then return end
+        due = true
+        C_Timer.After(0.3, function() due = false; UI.Refresh() end)
+    end)
     local ldb = LibStub("LibDataBroker-1.1", true)
     if ldb then
         ldb:NewDataObject(ADDON, {

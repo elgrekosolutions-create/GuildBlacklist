@@ -11,7 +11,7 @@ ns.Mark = Mark
 local function listedUnit(unit)
     if not unit or not S.Bool(UnitIsPlayer(unit)) then return nil end
     local name = ns.Util.FullName(unit)
-    if not name then return nil end
+    if not name or ns.Guild.IsMember(name) then return nil end -- guildmates are never marked
     return D.Lookup(name)
 end
 
@@ -59,6 +59,7 @@ Mark.COOLDOWN = 86400
 
 --- Show the alert for a player name if due. Returns true when shown.
 function Mark.Alert(name, force)
+    if ns.Guild.IsMember(name) then return false end
     local key, active, banned = D.Lookup(name)
     if not key then return false end
     local e = banned and D.LatestBan(active) or active[#active]

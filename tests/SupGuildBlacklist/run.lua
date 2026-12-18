@@ -91,44 +91,169 @@ end
 do -- sync
     local M, ns = setup()
     local D = ns.Data
-    M.deliver("SGBL1", encode("N", { { id = "Bob-Builder#1#1", k = "report", t = "Evil", by = "Bob-Builder", r = "", at = 5 } }),
-        "GUILD", "Bob-Builder")
+    local T = 1765800000
+    local function deliver(op, p, dist, sender) M.deliver("SGBL2", encode(op, p), dist, sender); M.advance(0.2) end
+    local function rep(id, t, by, at, k) return { id = id, k = k or "report", t = t, by = by, r = "", at = at or T } end
+    deliver("N", { rep("Bob-Builder#1#1", "Evil", "Bob-Builder") }, "GUILD", "Bob-Builder")
     check(D.IsListed("Evil"), "sync N: author's entry merged")
-    M.deliver("SGBL1", encode("N", { { id = "x#1", k = "report", t = "Framed", by = "Alice-Wonder", r = "", at = 5 } }),
-        "GUILD", "Bob-Builder")
+    deliver("N", { rep("Alice-Wonder#1#1", "Framed", "Alice-Wonder") }, "GUILD", "Bob-Builder")
     check(not D.IsListed("Framed"), "sync N: entry by someone else rejected")
-    M.deliver("SGBL1", encode("E", { { id = "y#1", k = "report", t = "Other", by = "Alice-Wonder", r = "r", at = 6 } }),
-        "WHISPER", "Stranger-Out")
+    deliver("E", { rep("Alice-Wonder#1#2", "Other", "Alice-Wonder") }, "WHISPER", "Stranger-Out")
     check(not D.IsListed("Other"), "sync: whisper from non-guild ignored")
 
     M.comm.sent = {}
-    M.deliver("SGBL1", encode("H", "deadbeef:9"), "GUILD", "Alice-Wonder")
+    deliver("H", "deadbeef:9", "GUILD", "Alice-Wonder")
     M.advance(8)
     local s = M.comm.sent[1]
-    check(s and s.op == nil and s.dist == "WHISPER" and s.target == "Alice-Wonder" and decode(s.text).op == "I",
-        "sync H: answered with id list")
+    check(s and s.dist == "WHISPER" and s.target == "Alice-Wonder" and decode(s.text).op == "B"
+        and #decode(s.text).p == D.BUCKETS, "sync H: answered with bucket fingerprints")
 
+    -- Alice has one entry we lack, and none of ours: we send our ids for the buckets that differ
+    local theirId = "Alice-Wonder#9#1"
+    local evilId = "Bob-Builder#1#1"
+    local theirB = {}
+    for b = 1, D.BUCKETS do theirB[b] = 0 end
+    theirB[D.Bucket(theirId)] = D.IdHash(theirId) .. ":1"
     M.comm.sent = {}
-    M.deliver("SGBL1", encode("I", { "z#1" }), "WHISPER", "Alice-Wonder")
+    deliver("B", theirB, "WHISPER", "Alice-Wonder")
+    M.advance(1)
+    local sentIds = {}
+    for _, m in ipairs(M.comm.sent) do
+        local d = decode(m.text)
+        if d.op == "I" then for _, part in ipairs(d.p) do for _, id in ipairs(part[2]) do sentIds[id] = part[1] end end end
+    end
+    check(sentIds[evilId] == D.Bucket(evilId), "sync B: our ids sent for differing buckets")
+    -- their I for the bucket holding their entry (and Evil's bucket, empty): we send Evil, ask for theirs
+    M.comm.sent = {}
+    local parts = { { D.Bucket(theirId), { theirId } } }
+    if D.Bucket(evilId) ~= D.Bucket(theirId) then parts[2] = { D.Bucket(evilId), {} } end
+    deliver("I", parts, "WHISPER", "Alice-Wonder")
+    M.advance(1)
     local ops = {}
     for _, m in ipairs(M.comm.sent) do ops[decode(m.text).op] = decode(m.text).p end
     local hasEvil = false
     for _, e in ipairs(ops.E or {}) do if e.t == "Evil" then hasEvil = true end end
     check(hasEvil, "sync I: sends what they lack")
+    check(ops.W and ops.W[1] == theirId, "sync I: asks for what we lack")
     ns.LoadSeed({ { at = 1, by = "Rep", t = "Seedy Guy", r = "x" }, { at = 2, by = "Rep", t = "Loner", r = "" } })
     check(ns.Data.IsBanned("Seedy Guy") and not ns.Data.IsBanned("Loner") and ns.Data.IsListed("Loner"),
         "seed: loaded, no-surname as warning")
     check(select(2, ns.Data.Lookup("Loner-Any"))[1].r:find("^Surname missing"), "seed: no-surname reason prefixed")
     check(#ns.LoadSeed({ { at = 1, by = "Rep", t = "Seedy Guy", r = "x" } }) == 0, "seed: loading twice adds nothing")
-    check(ops.W and ops.W[1] == "z#1", "sync I: asks for what we lack")
-    M.deliver("SGBL1", encode("E", { { id = "z#1", k = "absolve", t = "Evil", by = "Alice-Wonder", r = "", at = 9 } }),
-        "WHISPER", "Alice-Wonder")
+    local abs = rep("Alice-Wonder#9#1", "Evil", "Alice-Wonder", T + 9, "absolve")
+    deliver("E", { abs }, "WHISPER", "Alice-Wonder")
+    M.advance(3)
     check(not D.IsListed("Evil"), "sync E: absolve merged")
     local before = D.Hash()
-    M.deliver("SGBL1", encode("E", { { id = "z#1", k = "absolve", t = "Evil", by = "Alice-Wonder", r = "", at = 9 } }),
-        "WHISPER", "Alice-Wonder")
+    deliver("E", { abs }, "WHISPER", "Alice-Wonder")
     check(D.Hash() == before, "sync E: duplicate is a no-op")
+
+    -- validation of shared data
+    deliver("E", { rep("Alice-Wonder#2#1", "Bob-Builder", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Bob-Builder"), "validate: report on a guild member dropped")
+    deliver("E", { rep("Alice-Wonder#2#2", "Bob", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Bob"), "validate: no-surname report matching a guild first name dropped")
+    deliver("E", { rep("Someone-Else#2#3", "Forged-Id", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Forged-Id"), "validate: id not matching author dropped")
+    deliver("E", { rep("Alice-Wonder#2#4", "Old-Time", "Alice-Wonder", 5) }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Old-Time"), "validate: impossible date dropped")
+    deliver("E", { rep("Alice-Wonder#2#5", "Future-Time", "Alice-Wonder", T + 10 ^ 7) }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Future-Time"), "validate: future date dropped")
+    deliver("E", { rep("Alice-Wonder#2#6", "Pipe|cffff0000-X", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Pipe|cffff0000-X"), "validate: escape codes in names dropped")
+    local esc = rep("Alice-Wonder#2#7", "Linky-Guy", "Alice-Wonder"); esc.r = "see |Hitem:1|h[x]|h"
+    deliver("E", { esc }, "WHISPER", "Alice-Wonder")
+    check(D.Get("Alice-Wonder#2#7") and not D.Get("Alice-Wonder#2#7").r:find("|", 1, true),
+        "validate: escape codes stripped from reasons")
+    deliver("E", { rep("seed#Fake#1", "Fake-Seed", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
+    check(not D.IsListed("Fake-Seed"), "validate: seed entries are never taken from others")
+    deliver("E", { rep("Bob-Builder#3#1", "Unasked-For", "Bob-Builder") }, "WHISPER", "Bob-Builder")
+    check(not D.IsListed("Unasked-For"), "validate: entries from someone we are not syncing with dropped")
     check(#M.errors == 0, "sync: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
+do -- anti-spam
+    local M, ns = setup()
+    local D = ns.Data
+    local L = ns.Sync.LIMITS
+    local T = 1765800000
+    -- too many live reports from one author
+    local list = {}
+    for i = 1, L.SENDER_NEW + 5 do
+        list[i] = { id = "Bob-Builder#s#" .. i, k = "report", t = "Spam" .. i .. "-X", by = "Bob-Builder", r = "", at = T + i }
+    end
+    M.deliver("SGBL2", encode("N", list), "GUILD", "Bob-Builder"); M.advance(0.2)
+    check(D.IsListed("Spam1-X") and not D.IsListed("Spam" .. (L.SENDER_NEW + 1) .. "-X"),
+        "spam: new reports per author capped")
+    -- message flood blocks the sender for the session
+    for i = 1, L.SENDER_MSGS + 2 do M.deliver("SGBL2", encode("H", "x" .. i), "GUILD", "Alice-Wonder") end
+    M.advance(1)
+    M.deliver("SGBL2", encode("N", { { id = "Alice-Wonder#f#1", k = "report", t = "After-Flood", by = "Alice-Wonder",
+        r = "", at = T } }), "GUILD", "Alice-Wonder"); M.advance(1)
+    check(not D.IsListed("After-Flood"), "spam: flooding sender blocked")
+    M.advance(700)
+    M.deliver("SGBL2", encode("N", { { id = "Alice-Wonder#f#2", k = "report", t = "Later-On", by = "Alice-Wonder",
+        r = "", at = T } }), "GUILD", "Alice-Wonder"); M.advance(1)
+    check(not D.IsListed("Later-On"), "spam: block lasts until reload")
+    -- oversized message
+    M.deliver("SGBL2", string.rep("a", L.MAX_BYTES + 1), "GUILD", "Bob-Builder")
+    check(#M.errors == 0, "spam: oversized message ignored quietly")
+    -- in combat: held, decoded after
+    M.setCombat(true)
+    M.deliver("SGBL2", encode("N", { { id = "Bob-Builder#c#1", k = "report", t = "Combat-Guy", by = "Bob-Builder",
+        r = "", at = T } }), "GUILD", "Bob-Builder"); M.advance(1)
+    check(not D.IsListed("Combat-Guy"), "spam: not decoded in combat")
+    M.setCombat(false); M.advance(1)
+    check(D.IsListed("Combat-Guy"), "spam: decoded after combat")
+    -- garbage
+    M.deliver("SGBL2", "garbage!!", "GUILD", "Bob-Builder"); M.advance(1)
+    M.deliver("SGBL2", encode("E", "notatable"), "WHISPER", "Bob-Builder"); M.advance(1)
+    M.deliver("SGBL2", encode("I", { 1, {}, true }), "WHISPER", "Bob-Builder"); M.advance(1)
+    check(#M.errors == 0, "spam: garbage causes no errors " .. table.concat(M.errors, "; "))
+end
+
+do -- a big guild: only ~3 members answer a differing hash
+    local M, ns = setup()
+    local orig, origRandom = GetGuildRosterInfo, math.random
+    local n0 = #guild
+    for i = 1, 97 do guild[#guild + 1] = "Member" .. i .. "-Big" end
+    GetGuildRosterInfo = function(i) return guild[i], nil, nil, nil, nil, nil, nil, nil, true end
+    M.fire("GUILD_ROSTER_UPDATE")
+    check(ns.Guild.Online() == 100, "big guild: 100 online")
+    check(math.abs(ns.Sync.AnswerChance() - 3 / 99) < 1e-9, "big guild: answer chance 3/99")
+    local function asks(roll, who)
+        math.random = function(a) if a then return origRandom(a) end return roll end
+        M.comm.sent = {}
+        M.deliver("SGBL2", encode("H", "other:1"), "GUILD", who); M.advance(8)
+        math.random = origRandom
+        local b = 0
+        for _, m in ipairs(M.comm.sent) do if m.dist == "WHISPER" and m.target == who then b = b + 1 end end
+        return b
+    end
+    check(asks(0.5, "Member1-Big") == 0, "big guild: most members stay quiet")
+    local got = asks(0.01, "Member2-Big")
+    check(got == 1, "big guild: the lucky few answer " .. got .. " " .. table.concat(M.errors, "; "))
+    -- expected answers per ask across the guild
+    check(99 * ns.Sync.AnswerChance() == 3, "big guild: ~3 answers per ask")
+    for _ = n0 + 1, #guild do table.remove(guild) end
+    GetGuildRosterInfo = orig
+end
+
+do -- reports always check the current guild list
+    local M, ns = setup()
+    check(ns.Report("Bob", "x") == nil, "guild check: no-surname name of a guild member's first name refused")
+    check(ns.Report("Alice Wonder", "x", true) == nil, "guild check: warning on guildmate refused")
+    guild[#guild + 1] = "New-Member"
+    M.fire("GUILD_ROSTER_UPDATE")
+    check(ns.Report("New-Member", "x") == nil, "guild check: new member refused after roster update")
+    local _, err = ns.Report("Stranger-Danger", "x")
+    check(err == nil, "guild check: outsider allowed")
+    -- a member listed before joining is not marked
+    check(ns.Data.IsListed("Stranger-Danger"), "guild check: listed")
+    guild[#guild + 1] = "Stranger-Danger"
+    M.fire("GUILD_ROSTER_UPDATE")
+    check(not ns.Mark.Alert("Stranger-Danger", true), "guild check: no popup once they joined")
+    table.remove(guild); table.remove(guild)
 end
 
 do -- slash

@@ -1,6 +1,11 @@
 # SupGuildBlacklist changelog
 
-## Unreleased
+## 0.3.0
+- Guild members can never be blacklisted or warned: every ban and warning checks the current guild list (a name without a surname is refused if any member has that first name).
+- Players who join the guild are no longer shown as blacklisted (no black name, tooltip line or popup); their history is kept.
+- Shared data is checked before it is added: no reports on guild members, no impossible dates, no forged entries, no chat links or colour codes.
+- Sync scales to very large lists: only the parts of the list that differ are compared, data travels in small pieces, and a new member catches up from one guildmate instead of all of them, and only about 3 guildmates answer a sync check however big the guild is. Not compatible with 0.2.0: everyone needs this version to sync.
+- Spam protection on sync: size and rate limits per player, a cap on new reports per player, flooding players are ignored until /reload, and nothing is processed during combat.
 
 ## 0.2.0
 - First version: shared guild blacklist that syncs automatically with guildmates who have the addon.

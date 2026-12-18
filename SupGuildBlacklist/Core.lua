@@ -107,7 +107,7 @@ function ns.Print(fmt, ...)
 end
 
 -- Guild roster cache: which players are guildmates (to trust sync and to catch reports of our own members).
-local roster, rosterCount = {}, 0
+local roster, rosterCount, firstNames, online = {}, 0, {}, 0
 ns.Guild = {}
 function ns.Guild.IsMember(name)
     local key = ns.Data.Key(name)
@@ -115,21 +115,37 @@ function ns.Guild.IsMember(name)
     if roster[key] then return true end
     return roster[ns.Data.Short(key)] == "short" -- unique first name, stored without a surname
 end
+--- True when a report on this name could hit a guildmate: the exact member, or, for a name without
+--- a surname, any member with that first name.
+function ns.Guild.Protects(name)
+    local key = ns.Data.Key(name)
+    if not key then return false end
+    if roster[key] then return true end
+    return ns.Data.NoSurname(key) and (firstNames[key] or 0) > 0
+end
 function ns.Guild.Known() return rosterCount > 0 end
+--- Guildmates online right now (0 when unknown).
+function ns.Guild.Online() return online end
+--- Ask the server for a fresh roster (GUILD_ROSTER_UPDATE follows; the server throttles repeats).
+function ns.Guild.Request()
+    if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
+end
 local function readRoster()
     if not GetNumGuildMembers then return end
-    wipe(roster); rosterCount = 0
-    local shortSeen = {}
-    for i = 1, GetNumGuildMembers() do
-        local name = GetGuildRosterInfo(i)
+    local n = GetNumGuildMembers()
+    if n == 0 and rosterCount > 0 and IsInGuild and IsInGuild() then return end -- partial update, keep the last list
+    wipe(roster); wipe(firstNames); rosterCount, online = 0, 0
+    for i = 1, n do
+        local name, _, _, _, _, _, _, _, isOnline = GetGuildRosterInfo(i)
+        if isOnline then online = online + 1 end
         local key = ns.Data.Key(name)
         if key then
             roster[key] = true; rosterCount = rosterCount + 1
             local short = ns.Data.Short(key)
-            shortSeen[short] = (shortSeen[short] or 0) + 1
+            firstNames[short] = (firstNames[short] or 0) + 1
         end
     end
-    for short, n in pairs(shortSeen) do if n == 1 and not roster[short] then roster[short] = "short" end end
+    for short, c in pairs(firstNames) do if c == 1 and not roster[short] then roster[short] = "short" end end
 end
 ns:On("GUILD_ROSTER_UPDATE", readRoster)
 
