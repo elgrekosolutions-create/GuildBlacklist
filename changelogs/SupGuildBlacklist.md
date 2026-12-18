@@ -1,5 +1,7 @@
 # SupGuildBlacklist changelog
 
+## Unreleased
+
 ## 0.4.1
 - Status is now shown by name color everywhere (red = blacklisted, yellow = warning, green = cleared) instead of mixed "banned"/"blacklisted"/"warning" labels.
 - Right-click the minimap button for options; the list window has an Options button.
