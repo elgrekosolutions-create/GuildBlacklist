@@ -2,7 +2,7 @@
 ## Title: SupGuildBlacklist
 ## Notes: Shared guild blacklist: synced with guildmates, names shown in black, full history.
 ## IconTexture: Interface\AddOns\SupGuildBlacklist\Media\Icon
-## Version: 0.4.1
+## Version: 0.4.2
 ## Author: elgrekosolutions-create
 ## SavedVariables: SupGuildBlacklistDB
 ## SavedVariablesPerCharacter: SupGuildBlacklistCharDB

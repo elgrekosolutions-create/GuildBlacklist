@@ -71,13 +71,17 @@ end
 
 ---------------------------------------------------------------- window
 
-local function makeList(parent, rowHeight, init)
+local function makeList(parent, rowHeight, init, extent)
     local box = CreateFrame("Frame", nil, parent, "WowScrollBoxList")
     local bar = CreateFrame("EventFrame", nil, parent, "MinimalScrollBar")
     bar:SetPoint("TOPLEFT", box, "TOPRIGHT", 4, 0)
     bar:SetPoint("BOTTOMLEFT", box, "BOTTOMRIGHT", 4, 0)
     local view = CreateScrollBoxListLinearView()
-    view:SetElementExtent(rowHeight)
+    if extent and view.SetElementExtentCalculator then
+        view:SetElementExtentCalculator(function(_, data) return extent(box, data) end)
+    else
+        view:SetElementExtent(rowHeight)
+    end
     view:SetElementInitializer("Button", init)
     ScrollUtil.InitScrollBoxListWithScrollBar(box, bar, view)
     return box
@@ -130,14 +134,40 @@ local function initTargetRow(row, item)
     row:SetScript("OnClick", function() selected = item.key; UI.Refresh() end)
 end
 
+-- History rows grow with the reason (no cut-off): a small grey line (date, kind, author), then the reason.
+local REASON_FONT, HIST_PAD = "GameFontHighlight", 64 -- 64 = undo button + margins
+local measure
+
+local function historyHeight(box, e)
+    if not measure then
+        measure = box:CreateFontString(nil, "OVERLAY", REASON_FONT)
+        measure:Hide()
+        measure:SetJustifyH("LEFT")
+        measure:SetWordWrap(true)
+    end
+    measure:SetWidth(math.max(100, (box:GetWidth() or 0) - HIST_PAD))
+    measure:SetText(e.r)
+    return 26 + math.ceil(measure:GetStringHeight() or 14)
+end
+
 local function initHistoryRow(row, e)
-    if not row.text then
-        row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        row.text:SetPoint("TOPLEFT", 4, -2)
-        row.text:SetPoint("BOTTOMRIGHT", -56, 2)
+    if not row.head then
+        row.head = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        row.head:SetPoint("TOPLEFT", 4, -4)
+        row.head:SetPoint("RIGHT", -HIST_PAD, 0)
+        row.head:SetJustifyH("LEFT")
+        row.text = row:CreateFontString(nil, "OVERLAY", REASON_FONT)
+        row.text:SetPoint("TOPLEFT", row.head, "BOTTOMLEFT", 0, -4)
+        row.text:SetPoint("RIGHT", -HIST_PAD, 0)
         row.text:SetJustifyH("LEFT")
         row.text:SetJustifyV("TOP")
         row.text:SetWordWrap(true)
+        row.text:SetTextColor(1, 1, 1)
+        row.line = row:CreateTexture(nil, "BACKGROUND")
+        row.line:SetColorTexture(1, 1, 1, 0.08)
+        row.line:SetPoint("BOTTOMLEFT", 0, 0)
+        row.line:SetPoint("BOTTOMRIGHT", 0, 0)
+        row.line:SetHeight(1)
         row.undo = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
         row.undo:SetSize(50, 18)
         row.undo:SetPoint("TOPRIGHT", -2, -2)
@@ -154,8 +184,9 @@ local function initHistoryRow(row, e)
         what = "|cff40ff40Absolved|r"
     end
     if e.temp then what = "|cff00ccff[TEST]|r " .. what end
-    row.text:SetText(string.format("|cffaaaaaa%s|r %s by |cffffd100%s|r\n%s",
-        ns.Util.FormatTime(e.at), what, D.Display(e.by), e.r))
+    row.head:SetText(string.format("|cffaaaaaa%s|r  %s  |cffaaaaaaby|r |cffffd100%s|r",
+        ns.Util.FormatTime(e.at), what, D.Display(e.by)))
+    row.text:SetText(e.r)
     -- only your own reports can be undone; other people's are cleared with "Absolve player"
     local canUndo = e.k == "report" and D.IsOpen(e) and e.by == ns.me
     row.undo:SetShown(canUndo)
@@ -244,7 +275,7 @@ local function build()
     againBtn:SetPoint("RIGHT", absolveBtn, "LEFT", -4, 0)
     frame.againBtn = againBtn
 
-    historyList = makeList(frame, 40, initHistoryRow)
+    historyList = makeList(frame, 40, initHistoryRow, historyHeight)
     historyList:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -38)
     historyList:SetPoint("BOTTOMRIGHT", -34, 14)
 
