@@ -10,6 +10,7 @@ local frame = CreateFrame("Frame")
 local handlers = {}
 
 local function onError(err)
+    if ns.Log then ns.Log("error", "%s", tostring(err)) end
     print("|cffff5555" .. ADDON .. " error:|r", err)
 end
 ns.OnError = onError
@@ -106,6 +107,18 @@ function ns.Print(fmt, ...)
     print("|cff999999[Blacklist]|r " .. (select("#", ...) > 0 and fmt:format(...) or fmt))
 end
 
+--- Debug log: ring buffer in SavedVariables (SupGuildBlacklistDB.log), read after /reload.
+local LOG_MAX = 500
+function ns.Log(area, fmt, ...)
+    local db = SupGuildBlacklistDB
+    if not db then return end
+    local log = db.log
+    if type(log) ~= "table" then log = {}; db.log = log end
+    local ok, text = pcall(string.format, fmt, ...)
+    log[#log + 1] = date("%m-%d %H:%M:%S") .. " [" .. area .. "] " .. (ok and text or fmt)
+    while #log > LOG_MAX do table.remove(log, 1) end
+end
+
 -- Guild roster cache: which players are guildmates (to trust sync and to catch reports of our own members).
 local roster, rosterCount, firstNames, online = {}, 0, {}, 0
 ns.Guild = {}
@@ -162,6 +175,8 @@ ns:On("ADDON_LOADED", function(name)
     SupGuildBlacklistCharDB = SupGuildBlacklistCharDB or {}
     ns.db = SupGuildBlacklistDB.profile
     ns.Data.Attach(SupGuildBlacklistDB.entries)
+    -- reports on guildmates are kept (so every copy holds the same log) but never shown
+    ns.Data.Hidden = function(key) return ns.Guild.IsMember(key) end
     ns:Fire("ID_LOADED")
 end)
 
@@ -169,4 +184,5 @@ ns:On("PLAYER_LOGIN", function()
     ns.me = ns.Util.FullName("player")
     if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
     readRoster()
+    ns.Log("core", "login %s v%s, in guild %s", tostring(ns.me), ns.version, tostring(IsInGuild and IsInGuild()))
 end)

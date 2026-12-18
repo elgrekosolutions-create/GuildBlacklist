@@ -319,7 +319,8 @@ function UI.Refresh()
 end
 
 function UI.Toggle()
-    if not frame then build() end
+    -- a frame is created shown: on the first click just show it (toggling would hide it)
+    if not frame then build(); frame:Show(); UI.Refresh(); return end
     frame:SetShown(not frame:IsShown())
 end
 
@@ -415,7 +416,9 @@ local function slash(msg)
         end
     elseif cmd == "sync" then
         ns.Sync.Hello()
-        ns.Print("Asked the guild for missing entries (%s).", D.Hash())
+        ns.Print("Asked the guild for missing entries (%d synced entries).", D.TreeCount())
+    elseif cmd == "dev" and (ns.devInstall or ns.build == "dev") then
+        ns.Sync.Dev(rest)
     else
         for _, l in ipairs(HELP) do ns.Print(l) end
     end

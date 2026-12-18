@@ -1,6 +1,11 @@
 # SupGuildBlacklist changelog
 
-## Unreleased
+## 0.5.0
+- The minimap button (and /sgbl) now opens the list window on the first click.
+- Faster, lighter guild sync: guildmates compare their lists by year, month and day and only exchange what differs. Works alongside older versions.
+- Reports you make while on a character outside the guild now reach the guild once you log in on a guild character.
+- Sync never runs in combat or inside dungeons, raids and battlegrounds, and in the open world it does a little work per frame so it can't cause lag.
+- Reports on players who later join the guild are kept in the shared list but no longer shown.
 
 ## 0.4.2
 - History entries in the list window show the full reason (no more cut-off text) in a larger, easier to read font.

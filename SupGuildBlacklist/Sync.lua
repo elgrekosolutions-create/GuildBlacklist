@@ -1,43 +1,30 @@
--- Sync: share the log with the guild over the addon channel.
---   N  {entries}            GUILD    a player just added these (sender must be their author)
---   H  hash                 GUILD    "this is what I have" (login, every 15 min, /sgbl sync)
---   B  {bucket sums}        WHISPER  reply to a different hash: a fingerprint per id bucket (256)
---   I  {{bucket, ids}, ...} WHISPER  my ids in the buckets that differ (several buckets per message)
---   W  {ids}                WHISPER  "send me these"
---   E  {entries}            WHISPER  entries the other side lacks
--- Every exchange is a union, so it does not matter who answers or in which order. Only buckets that
--- differ travel, and everything is sent in chunks, so a list of tens of thousands of entries still syncs.
+-- Sync: wires SyncCore (the protocol, see there) to the addon channel. Here: encoding, per-sender rate
+-- limits, holding messages during combat, paced sending, heartbeats, and the public Report/Absolve.
 -- Anyone can send addon messages, so assume a bad actor: messages are size- and rate-limited per sender
--- and overall, decoded one per frame (after combat), and every received entry is validated before merge.
--- Relayed history (E) is only taken from a player we are syncing with (we whispered them first).
+-- and overall, decoded a few per frame (after combat), and every received entry is validated before merge.
 local _, ns = ...
 
-local PREFIX = "SGBL2" -- 2: bucketed sync (0.2.0 used SGBL1 with whole id lists)
+local PREFIX = "SGBL2" -- unchanged since 0.2: new message types ride along, old clients ignore them
 local Sync = {}
 ns.Sync = Sync
 
 local LibSerialize = LibStub("LibSerialize")
 local LibDeflate = LibStub("LibDeflate")
 local D = ns.Data
+local C = ns.SyncCore
 
 local comm = {}
 
--- Send sizes
-local CHUNK_IDS = 600           -- ids per I/W message (~4 KB)
-local CHUNK_ENTRIES = 100       -- entries per E message (~2.5 KB, ~10 ms to encode)
--- Receive limits (same scheme as WhatTheDamage's sharing)
+-- Receive limits
 local MAX_BYTES = 32000         -- encoded size of one message we are willing to decode
-local MAX_MSG_ENTRIES = 400     -- entries looked at per message
-local MAX_MSG_IDS = 2000        -- ids looked at per message
-local MAX_PENDING, MAX_PENDING_BYTES = 64, 1024000 -- messages held while in combat
+local MAX_PENDING, MAX_PENDING_BYTES = 256, 1024000 -- messages waiting (held while paused)
 local WINDOW = 600              -- s: rate window
 local SENDER_MSGS, SENDER_BYTES = 30, 200000   -- per sender per window, unsolicited
 local PEER_MSGS, PEER_BYTES = 2000, 12000000   -- per sender per window while we sync with them
-local PEER_TIME = 900           -- s: a sync partner stays one this long after we last whispered them
 local ALL_MSGS = 4000           -- every sender together per window
-local SENDER_NEW = 30           -- new reports/absolves one player may AUTHOR per window (live N messages)
-Sync.LIMITS = { MAX_BYTES = MAX_BYTES, SENDER_MSGS = SENDER_MSGS, SENDER_NEW = SENDER_NEW,
-    CHUNK_IDS = CHUNK_IDS, CHUNK_ENTRIES = CHUNK_ENTRIES, PEER_MSGS = PEER_MSGS }
+Sync.LIMITS = { MAX_BYTES = MAX_BYTES, SENDER_MSGS = SENDER_MSGS, SENDER_NEW = C.SENDER_NEW,
+    CHUNK_IDS = C.CHUNK_IDS, CHUNK_ENTRIES = C.CHUNK_ENTRIES, PEER_MSGS = PEER_MSGS }
+Sync.ANSWERS = C.ANSWERS
 
 local function encode(op, payload)
     local s = LibSerialize:Serialize({ op = op, p = payload })
@@ -53,207 +40,46 @@ local function decode(text)
     if ok and type(msg) == "table" and type(msg.op) == "string" then return msg end
 end
 
-local partners = {} -- [sender] = GetTime() we last whispered them (they may answer with bulk data)
-local function isPartner(sender) return partners[sender] and GetTime() - partners[sender] < PEER_TIME end
+local devPeer -- dev test peer (see Sync.Dev), reached by GUILD messages and whispers to its name
+local DEV_PEER = "Testpeer-Dev"
 
-local function send(op, payload, dist, target)
-    if dist == "GUILD" and not (IsInGuild and IsInGuild()) then return end
-    if dist == "WHISPER" then partners[target] = GetTime() end
-    comm:SendCommMessage(PREFIX, encode(op, payload), dist, target, "BULK")
+local function wireSend(op, payload, dist, target)
+    if devPeer and (dist == "GUILD" or target == DEV_PEER) then devPeer.deliver(encode(op, payload)) end
+    if target == DEV_PEER then return end
+    if dist == "GUILD" and not (IsInGuild and IsInGuild()) then
+        ns.Log("sync", "send %s skipped: not in a guild", op); return
+    end
+    local text = encode(op, payload)
+    ns.Log("sync", "send %s to %s%s (%d bytes)", op, dist, target and (" " .. target) or "", #text)
+    comm:SendCommMessage(PREFIX, text, dist, target, "BULK")
 end
 
--- Outgoing bulk work: one job per frame (each encodes one chunk), paused in combat, so a big send never
--- stutters. The comm library then trickles the messages out at the server's addon bandwidth.
-local outJobs, outFrame = {}, CreateFrame("Frame")
-outFrame:Hide()
-outFrame:SetScript("OnUpdate", function(self)
-    if InCombatLockdown and InCombatLockdown() then return end
-    local job = table.remove(outJobs, 1)
+-- Nothing runs in combat or inside an instance (dungeon, raid, battleground): received messages wait,
+-- sends wait, heartbeats are skipped (the next one catches up). In the open world all sync work is one
+-- job per frame: decoding one message, handling it, or encoding one outgoing chunk. The comm library
+-- then trickles messages out at the server's addon bandwidth.
+local function paused()
+    if InCombatLockdown and InCombatLockdown() then return true end
+    if IsInInstance then local inside = IsInInstance(); if inside then return true end end
+    return false
+end
+Sync.Paused = paused
+local jobs, jobFrame = {}, CreateFrame("Frame")
+jobFrame:Hide()
+jobFrame:SetScript("OnUpdate", function(self)
+    if paused() then return end
+    local job = table.remove(jobs, 1)
     if not job then self:Hide(); return end
-    job()
+    xpcall(job, ns.OnError)
 end)
-local function later(fn) outJobs[#outJobs + 1] = fn; outFrame:Show() end
+local function later(fn) jobs[#jobs + 1] = fn; jobFrame:Show() end
 
---- Send a long list in chunks.
-local function sendChunked(op, list, size, target)
-    for i = 1, #list, size do
-        local part = {}
-        for j = i, math.min(i + size - 1, #list) do part[#part + 1] = list[j] end
-        later(function() send(op, part, "WHISPER", target) end)
-    end
-end
-
-local function isMe(sender)
-    local k = D.Key(sender)
-    return ns.me ~= nil and (k == ns.me or k == D.Short(ns.me))
-end
-
-local function entriesFor(ids)
-    local out = {}
-    for i = 1, #ids do
-        local e = type(ids[i]) == "string" and D.GetShared(ids[i])
-        if e then out[#out + 1] = e end
-    end
-    return out
-end
-
-local replied = {} -- [op .. sender] = time we last answered (throttles repeated requests)
-local function throttled(key, secs)
-    local now = GetTime()
-    if replied[key] and now - replied[key] < secs then return true end
-    replied[key] = now
-end
-
-local handlers = {}
-
--- rate state: [sender] = { t0, msgs, bytes, blocked, authored }; all = { t0, msgs }
-local rate, all = {}, { t0 = 0, msgs = 0 }
 local warned = {}
 local function refuse(sender, why)
+    ns.Log("sync", "refused %s: %s", tostring(sender), tostring(why))
     if warned[sender .. why] then return end
     warned[sender .. why] = true
     ns.Print("Ignoring blacklist data from %s: %s.", D.Display(D.Key(sender)) or tostring(sender), why)
-end
-
-local function senderState(sender)
-    local now = GetTime()
-    local r = rate[sender]
-    if not r or (now - r.t0 > WINDOW and not r.blocked) then
-        r = { t0 = now, msgs = 0, bytes = 0, authored = 0 }
-        rate[sender] = r
-    end
-    return r
-end
-
---- true when this message is within the sender's and everyone's budget
-function Sync.Allow(sender, bytes)
-    local r = senderState(sender)
-    if r.blocked then return false end
-    r.msgs, r.bytes = r.msgs + 1, r.bytes + bytes
-    local maxMsgs, maxBytes = SENDER_MSGS, SENDER_BYTES
-    if isPartner(sender) then maxMsgs, maxBytes = PEER_MSGS, PEER_BYTES end
-    if r.msgs > maxMsgs or r.bytes > maxBytes then
-        r.blocked = true
-        refuse(sender, "too many messages, blocked until you reload")
-        return false
-    end
-    local now = GetTime()
-    if now - all.t0 > WINDOW then all.t0, all.msgs = now, 0 end
-    all.msgs = all.msgs + 1
-    return all.msgs <= ALL_MSGS
-end
-
---- Keep the entries that pass every check; never lets a guildmate be reported.
-local function filterRemote(p, sender, live)
-    local out, dropped = {}, {}
-    local now = ns.Util.Now()
-    local r = senderState(sender)
-    local sk = D.Short(D.Key(sender))
-    for i = 1, math.min(#p, MAX_MSG_ENTRIES) do
-        local e = p[i]
-        local ok, why = D.ValidRemote(e, now)
-        if ok and D.GetShared(e.id) then ok = false end -- already have it: not new, no budget used
-        if ok and live and D.Short(D.Key(e.by)) ~= sk then ok, why = false, "sent for someone else" end
-        if ok and e.k == "report" and ns.Guild.Protects(e.t) then ok, why = false, "reports a guild member" end
-        if ok and live then
-            r.authored = r.authored + 1
-            if r.authored > SENDER_NEW then ok, why = false, "too many new reports" end
-        end
-        if ok then out[#out + 1] = e elseif why then dropped[why] = (dropped[why] or 0) + 1 end
-    end
-    for why, n in pairs(dropped) do refuse(sender, string.format("%s (%d)", why, n)) end
-    return out
-end
-
-function handlers.N(p, sender)
-    if type(p) ~= "table" then return end
-    local added = D.Merge(filterRemote(p, sender, true))
-    for i = 1, #added do Sync.Announce(added[i]) end
-end
-
--- With N guildmates online, an H whose list differs would get up to N-1 answers. Each of us answers
--- with a chance of ANSWERS/(N-1), so about ANSWERS reply however big the guild is. The asker says H
--- twice at login, so the chance nobody answers both times is about e^-6 (0.25%), and the 15 min
--- heartbeat retries after that.
-Sync.ANSWERS = 3
-function Sync.AnswerChance()
-    local others = ns.Guild.Online() - 1
-    if others <= Sync.ANSWERS then return 1 end
-    return Sync.ANSWERS / others
-end
-
-function handlers.H(p, sender)
-    if p == D.Hash() or throttled("H" .. sender, 60) then return end
-    if math.random() >= Sync.AnswerChance() then return end
-    -- spread the answers out so a whole guild does not reply in the same instant
-    C_Timer.After(1 + math.random() * 5, function() send("B", D.Buckets(), "WHISPER", sender) end)
-end
-
---- Their bucket fingerprints: send our ids for every bucket that differs (they work out the rest).
--- One sync partner at a time: after our H every guildmate with a different list answers with B, but
--- only the first is asked for data (the others would send the same entries again).
-local busyWith, busyUntil = nil, 0
-local BUSY = 120 -- s: a catch-up counts as running while data kept arriving this recently
-
-function handlers.B(p, sender)
-    if type(p) ~= "table" or throttled("B" .. sender, 30) then return end
-    if busyWith and busyWith ~= sender and GetTime() < busyUntil then return end
-    local mine, diff = D.Buckets(), {}
-    for b = 1, D.BUCKETS do
-        if tostring(p[b] or 0) ~= tostring(mine[b]) then diff[#diff + 1] = b end
-    end
-    if #diff == 0 then return end
-    busyWith, busyUntil = sender, GetTime() + BUSY
-    local ids = D.IdsIn(diff)
-    -- pack whole buckets into messages of about CHUNK_IDS ids
-    local msg, n = {}, 0
-    local function flush()
-        if #msg > 0 then local m = msg; later(function() send("I", m, "WHISPER", sender) end) end
-        msg, n = {}, 0
-    end
-    for _, b in ipairs(diff) do
-        if n > 0 and n + #ids[b] > CHUNK_IDS then flush() end
-        msg[#msg + 1] = { b, ids[b] }
-        n = n + #ids[b]
-    end
-    flush()
-end
-
---- Their ids in some buckets: send what they lack there, ask for what we lack.
-function handlers.I(p, sender)
-    if type(p) ~= "table" then return end
-    local buckets, theirs, want, seen = {}, {}, {}, 0
-    for i = 1, math.min(#p, D.BUCKETS) do
-        local part = p[i]
-        local b = type(part) == "table" and tonumber(part[1])
-        if b and b >= 1 and b <= D.BUCKETS and type(part[2]) == "table" then
-            buckets[#buckets + 1] = b
-            local list = part[2]
-            for j = 1, #list do
-                seen = seen + 1
-                if seen > MAX_MSG_IDS then break end
-                local id = list[j]
-                if type(id) == "string" and #id <= 120 and D.Bucket(id) == b then
-                    theirs[id] = true
-                    if not D.GetShared(id) then want[#want + 1] = id end
-                end
-            end
-        end
-    end
-    local give = {}
-    for _, ids in pairs(D.IdsIn(buckets)) do
-        for i = 1, #ids do if not theirs[ids[i]] then give[#give + 1] = ids[i] end end
-    end
-    if #give > 0 then sendChunked("E", entriesFor(give), CHUNK_ENTRIES, sender) end
-    if #want > 0 then sendChunked("W", want, CHUNK_IDS, sender) end
-end
-
-function handlers.W(p, sender)
-    if type(p) ~= "table" then return end
-    local ids = {}
-    for i = 1, math.min(#p, MAX_MSG_IDS) do ids[i] = p[i] end
-    local list = entriesFor(ids)
-    if #list > 0 then sendChunked("E", list, CHUNK_ENTRIES, sender) end
 end
 
 -- bulk arrivals: merge silently, refresh the UI and names once when the burst is over
@@ -273,20 +99,65 @@ local function notifySoon(n)
     C_Timer.After(2.05, check)
 end
 
-function handlers.E(p, sender)
-    if type(p) ~= "table" then return end
-    if not isPartner(sender) then refuse(sender, "entries we did not ask for"); return end
-    if sender == busyWith then busyUntil = GetTime() + BUSY end
-    local added = D.Merge(filterRemote(p, sender, false), true)
-    if #added > 0 then notifySoon(#added) end
+local core = C.New(D, {
+    send = wireSend,
+    later = later,
+    after = function(sec, fn) C_Timer.After(sec, function() later(fn) end) end,
+    now = GetTime,
+    time = function() return ns.Util.Now() end,
+    random = function() return math.random() end,
+    online = function() return ns.Guild.Online() end,
+    log = function(...) ns.Log(...) end,
+    announce = function(e) Sync.Announce(e) end,
+    synced = notifySoon,
+    refused = refuse,
+})
+Sync.core = core
+function Sync.AnswerChance() return core.AnswerChance() end
+
+-- rate state: [sender] = { t0, msgs, bytes, blocked }; all = { t0, msgs }
+local rate, all = {}, { t0 = 0, msgs = 0 }
+local function senderState(sender)
+    local now = GetTime()
+    local r = rate[sender]
+    if not r or (now - r.t0 > WINDOW and not r.blocked) then
+        r = { t0 = now, msgs = 0, bytes = 0 }
+        rate[sender] = r
+    end
+    return r
 end
 
-local pending = { bytes = 0 }
+--- true when this message is within the sender's and everyone's budget
+function Sync.Allow(sender, bytes)
+    local r = senderState(sender)
+    if r.blocked then return false end
+    r.msgs, r.bytes = r.msgs + 1, r.bytes + bytes
+    local maxMsgs, maxBytes = SENDER_MSGS, SENDER_BYTES
+    if core.IsPartner(sender) then maxMsgs, maxBytes = PEER_MSGS, PEER_BYTES end
+    if r.msgs > maxMsgs or r.bytes > maxBytes then
+        r.blocked = true
+        refuse(sender, "too many messages, blocked until you reload")
+        return false
+    end
+    local now = GetTime()
+    if now - all.t0 > WINDOW then all.t0, all.msgs = now, 0 end
+    all.msgs = all.msgs + 1
+    return all.msgs <= ALL_MSGS
+end
+
+local function isMe(sender)
+    local k = D.Key(sender)
+    return ns.me ~= nil and (k == ns.me or k == D.Short(ns.me))
+end
+
+local pending = { bytes = 0 } -- bytes held while paused
 
 local function handle(text, sender)
     local msg = decode(text)
-    local h = msg and handlers[msg.op]
-    if h then h(msg.p, sender) end
+    local p = msg and msg.p
+    ns.Log("sync", "recv %s from %s (%s)", msg and msg.op or "undecodable", tostring(sender),
+        type(p) == "table" and (#p .. " items") or type(p))
+    if msg then core.Receive(msg.op, msg.p, sender) end
 end
 
 local function onComm(_, text, dist, sender)
@@ -296,27 +167,23 @@ local function onComm(_, text, dist, sender)
         refuse(sender, "message too large"); return
     end
     -- only guildmates, checked against the current roster (GUILD messages are guildmates by definition)
-    if dist == "WHISPER" and not (ns.Guild.Known() and ns.Guild.IsMember(sender)) then return end
-    if not Sync.Allow(sender, #text) then return end
-    -- decode later, a few messages per frame, never in combat, so a burst can't freeze the game
-    if InCombatLockdown and InCombatLockdown() then
-        if #pending < MAX_PENDING and pending.bytes + #text <= MAX_PENDING_BYTES then
-            pending.bytes = pending.bytes + #text
-            pending[#pending + 1] = { text, sender }
-        end
-        return
+    if dist == "WHISPER" and not (ns.Guild.Known() and ns.Guild.IsMember(sender)) then
+        ns.Log("sync", "ignored whisper from non-guildmate %s", tostring(sender)); return
     end
-    ns.Util.Queue(function() handle(text, sender) end)
+    if not Sync.Allow(sender, #text) then ns.Log("sync", "rate-limited %s", tostring(sender)); return end
+    -- decode later, one message per frame; while paused only hold a bounded amount (anything dropped is
+    -- found again by the next heartbeat)
+    if #jobs >= MAX_PENDING or (paused() and pending.bytes + #text > MAX_PENDING_BYTES) then
+        ns.Log("sync", "busy, dropped a message from %s", tostring(sender)); return
+    end
+    if paused() then pending.bytes = pending.bytes + #text end
+    later(function() handle(text, sender) end)
 end
 Sync.OnComm = onComm
 
-ns:On("PLAYER_REGEN_ENABLED", function()
-    for i = 1, #pending do
-        local m = pending[i]
-        ns.Util.Queue(function() handle(m[1], m[2]) end)
-    end
-    wipe(pending); pending.bytes = 0
-end)
+local function resume() if not paused() then pending.bytes = 0 end end
+ns:On("PLAYER_REGEN_ENABLED", resume)
+ns:On("PLAYER_ENTERING_WORLD", resume)
 
 --- Chat line for an entry someone else added.
 function Sync.Announce(e)
@@ -327,9 +194,12 @@ function Sync.Announce(e)
     end
 end
 
-function Sync.Broadcast(list) send("N", list, "GUILD") end
+function Sync.Broadcast(list) core.Broadcast(list) end
 
-function Sync.Hello() send("H", D.Hash(), "GUILD") end
+function Sync.Hello()
+    if paused() then ns.Log("sync", "hello skipped: combat or instance"); return end
+    core.Hello()
+end
 
 ns:On("ID_LOADED", function()
     LibStub("AceComm-3.0"):Embed(comm)
@@ -337,10 +207,88 @@ ns:On("ID_LOADED", function()
 end)
 
 ns:On("PLAYER_LOGIN", function()
+    core.ExpectLegacy() -- until we know nobody runs an old version, speak both
     C_Timer.After(15, Sync.Hello)
-    C_Timer.After(75, Sync.Hello) -- second try: answers are random, see handlers.H
+    C_Timer.After(75, Sync.Hello) -- second try: answers are random, see SyncCore handlers.S
     ns.Util.Ticker(900, Sync.Hello)
 end)
+
+-- Developer tools (dev installs only, /sgbl dev ...): make this copy out of date on purpose to watch sync
+-- repair it. Removed entries are kept in SupGuildBlacklistDB.devRewound until "restore".
+-- The test peer is a second copy of the sync engine with its own store (a copy of ours plus whatever
+-- rewind removed): a guildmate who has everything. Its messages go through the same encoding, the same
+-- one-job-per-frame queue and the same combat/instance pause as real ones, so sync can be watched alone.
+local function startPeer()
+    local db = SupGuildBlacklistDB
+    local PD = ns.NewData()
+    local store = {}
+    for id, e in pairs(db.entries) do store[id] = ns.Util.Copy(e) end
+    for id, e in pairs(db.devRewound or {}) do store[id] = ns.Util.Copy(e) end
+    PD.Attach(store)
+    local peer = {}
+    peer.core = C.New(PD, {
+        send = function(op, payload, dist, target)
+            if dist == "GUILD" or D.Key(target) == ns.me then
+                local text = encode(op, payload)
+                ns.Log("dev", "peer sends %s (%d bytes)", op, #text)
+                later(function() handle(text, DEV_PEER) end)
+            end
+        end,
+        later = later,
+        after = function(sec, fn) C_Timer.After(sec, function() later(fn) end) end,
+        now = GetTime,
+        time = function() return ns.Util.Now() end,
+        random = function() return math.random() end,
+        online = function() return 2 end,
+        log = function(_, fmt, ...) ns.Log("dev", "peer " .. fmt, ...) end,
+    })
+    function peer.deliver(text)
+        later(function()
+            local msg = decode(text)
+            if msg then peer.core.Receive(msg.op, msg.p, ns.me) end
+        end)
+    end
+    peer.D = PD
+    return peer
+end
+
+function Sync.Dev(args)
+    local cmd, arg = (args or ""):match("^(%S*)%s*(.-)$")
+    local db = SupGuildBlacklistDB
+    if cmd == "peer" then
+        if arg == "off" then devPeer = nil; ns.Print("Dev: test peer gone."); return end
+        devPeer = startPeer()
+        ns.Print("Dev: test peer online with %d synced entries (you have %d). It says hello in 3 s; /sgbl sync to ask it.",
+            devPeer.D.TreeCount(), D.TreeCount())
+        local p = devPeer
+        C_Timer.After(3, function() if devPeer == p then later(p.core.Hello) end end)
+    elseif cmd == "rewind" then
+        local days = tonumber(arg) or 1
+        local cut = ns.Util.Now() - days * 86400
+        db.devRewound = db.devRewound or {}
+        local n = 0
+        for id, e in pairs(db.entries) do
+            if D.InTree(id) and e.at >= cut then db.devRewound[id] = e; db.entries[id] = nil; n = n + 1 end
+        end
+        D.Attach(db.entries); D.Notify()
+        ns.Log("dev", "rewind %d days: removed %d entries", days, n)
+        ns.Print("Dev: removed %d entries newer than %d day(s) (saved; /sgbl dev restore). Now /sgbl sync.", n, days)
+    elseif cmd == "restore" then
+        local list = {}
+        for _, e in pairs(db.devRewound or {}) do list[#list + 1] = e end
+        local added = D.Merge(list)
+        db.devRewound = nil
+        ns.Print("Dev: restored %d entries (%d were back already from sync).", #added, #list - #added)
+    else
+        local st = core.stats
+        local parts = {}
+        for op, c in pairs(st.recv) do parts[#parts + 1] = op .. "=" .. c end
+        ns.Print("Dev: %d synced entries, root %s, got %d from sync this session; received %s; paused %s",
+            D.TreeCount(), D.Digest(0) or "-", st.added, table.concat(parts, " "), tostring(paused()))
+        if devPeer then ns.Print("Dev: test peer has %d synced entries.", devPeer.D.TreeCount()) end
+        ns.Print("/sgbl dev rewind <days> | peer [off] | restore | status")
+    end
+end
 
 ---------------------------------------------------------------- public actions
 
@@ -349,6 +297,7 @@ Sync.TEST_LIFETIME = 300
 
 -- Store an entry: shared (saved + sent to the guild) or, for tests, local and removed after 5 minutes.
 local function store(e, test)
+    ns.Log("report", "%s %s %s: %s", test and "test" or "store", e.k, tostring(e.t), tostring(e.r))
     if test then
         D.AddTemp(e)
         C_Timer.After(Sync.TEST_LIFETIME, function() D.RemoveTemp(e.id) end)
@@ -363,10 +312,11 @@ function ns.Report(target, reason, warn, test)
     local me = ns.me or ns.Util.FullName("player")
     if not me then return nil, "cannot read your own name yet" end
     local e, err = D.Make("report", target, me, reason, ns.Util.Now(), nil, warn and "warn" or nil)
-    if not e then return nil, err end
+    if not e then ns.Log("report", "refused %s: %s", tostring(target), tostring(err)); return nil, err end
     -- always against the current guild list: refresh it, and refuse while it is unknown
     ns.Guild.Request()
     if IsInGuild and IsInGuild() and not ns.Guild.Known() then
+        ns.Log("report", "refused %s: guild list not loaded", tostring(e.t))
         return nil, "guild list not loaded yet, try again in a few seconds"
     end
     if ns.Guild.Protects(e.t) then

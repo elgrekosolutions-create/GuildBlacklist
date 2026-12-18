@@ -2,7 +2,7 @@
 ## Title: SupGuildBlacklist
 ## Notes: Shared guild blacklist: synced with guildmates, names shown in black, full history.
 ## IconTexture: Interface\AddOns\SupGuildBlacklist\Media\Icon
-## Version: 0.4.2
+## Version: 0.5.0
 ## Author: elgrekosolutions-create
 ## SavedVariables: SupGuildBlacklistDB
 ## SavedVariablesPerCharacter: SupGuildBlacklistCharDB
@@ -12,6 +12,7 @@ Core.lua
 Build.lua
 Util\Secret.lua
 Data.lua
+SyncCore.lua
 Sync.lua
 SeedData.lua
 Seed.lua

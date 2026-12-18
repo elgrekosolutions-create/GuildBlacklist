@@ -150,9 +150,13 @@ do -- sync
 
     -- validation of shared data
     deliver("E", { rep("Alice-Wonder#2#1", "Bob-Builder", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
-    check(not D.IsListed("Bob-Builder"), "validate: report on a guild member dropped")
+    -- kept (every copy must hold the same log or sync never settles) but never shown or alerted
+    local function shown(key) for _, t in ipairs(D.Targets()) do if t.key == key then return true end end end
+    check(D.Get("Alice-Wonder#2#1") and not shown("Bob-Builder") and not ns.Mark.Alert("Bob-Builder", true),
+        "validate: report on a guild member kept but hidden")
     deliver("E", { rep("Alice-Wonder#2#2", "Bob", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
-    check(not D.IsListed("Bob"), "validate: no-surname report matching a guild first name dropped")
+    check(D.Get("Alice-Wonder#2#2") and not shown("Bob"),
+        "validate: no-surname report matching a guild first name kept but hidden")
     deliver("E", { rep("Someone-Else#2#3", "Forged-Id", "Alice-Wonder") }, "WHISPER", "Alice-Wonder")
     check(not D.IsListed("Forged-Id"), "validate: id not matching author dropped")
     deliver("E", { rep("Alice-Wonder#2#4", "Old-Time", "Alice-Wonder", 5) }, "WHISPER", "Alice-Wonder")
@@ -357,6 +361,101 @@ do -- minimap button
     ns.UI.Slash("minimap")
     check(ns.db.minimap.hide == true and not _G.SupGuildBlacklistMinimapButton:IsShown(), "minimap: hidden by /sgbl minimap")
     check(#M.errors == 0, "minimap: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
+do -- new protocol through the real addon: S -> T answer, G -> E, own entries offered
+    local M, ns = setup()
+    local D = ns.Data
+    local e = ns.Report("Kadoghan Forjasombra", "ninja")
+    check(e and D.Digest(0) ~= nil, "tree: own report in the tree")
+    M.comm.sent = {}
+    M.deliver("SGBL2", encode("S", { r = "", y = {} }), "GUILD", "Alice-Wonder"); M.advance(8)
+    local t
+    for _, m in ipairs(M.comm.sent) do if m.target == "Alice-Wonder" then t = decode(m.text) end end
+    check(t and t.op == "T" and t.p.s == 1 and #t.p.have == 1 and t.p.have[1] == math.floor(D.DayKey(e.at) / 10000),
+        "S: answered with the year they lack")
+    M.comm.sent = {}
+    M.deliver("SGBL2", encode("G", { math.floor(D.DayKey(e.at) / 10000) }), "WHISPER", "Alice-Wonder"); M.advance(1)
+    local got = M.comm.sent[1] and decode(M.comm.sent[1].text)
+    check(got and got.op == "E" and got.p[1].id == e.id, "G: whole year sent")
+    -- their answer the other way: they hold an entry we lack, we ask with G and take the E
+    M.comm.sent = {}
+    local theirs = { id = "Alice-Wonder#1797600000#1", k = "report", t = "Far-Away", by = "Alice-Wonder", r = "x",
+        at = 1765800000 }
+    local year = math.floor(D.DayKey(theirs.at) / 10000)
+    M.deliver("SGBL2", encode("T", { s = 1, have = { year } }), "WHISPER", "Alice-Wonder"); M.advance(1)
+    local g = M.comm.sent[1] and decode(M.comm.sent[1].text)
+    check(g and g.op == "G" and g.p[1] == year, "T have: asked with G")
+    M.deliver("SGBL2", encode("E", { theirs }), "WHISPER", "Alice-Wonder"); M.advance(3)
+    check(D.IsListed("Far-Away"), "E after our G: merged")
+    check(#M.errors == 0, "new sync: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
+do -- no sync work in instances or combat; one job per frame in the world
+    local M, ns = setup()
+    local D = ns.Data
+    local orig = IsInInstance
+    IsInInstance = function() return true, "party" end
+    local function msg(i) return encode("N", { { id = "Bob-Builder#p#" .. i, k = "report", t = "Inst" .. i .. "-X",
+        by = "Bob-Builder", r = "", at = 1765800000 } }) end
+    for i = 1, 5 do M.deliver("SGBL2", msg(i), "GUILD", "Bob-Builder") end
+    M.comm.sent = {}
+    M.advance(120)
+    check(not D.IsListed("Inst1-X"), "instance: messages held")
+    check(#M.comm.sent == 0, "instance: heartbeat and answers held")
+    IsInInstance = orig
+    M.fire("PLAYER_ENTERING_WORLD")
+    M.advance(2 / 60 + 0.001) -- two frames
+    local n = 0
+    for i = 1, 5 do if D.IsListed("Inst" .. i .. "-X") then n = n + 1 end end
+    check(n >= 1 and n <= 2, "world: one message per frame (" .. n .. " after 2 frames)")
+    M.advance(1)
+    check(D.IsListed("Inst5-X"), "world: all handled after leaving")
+    M.setCombat(true)
+    ns.Sync.Hello()
+    check(#M.comm.sent == 0, "combat: no hello")
+    M.setCombat(false)
+    check(#M.errors == 0, "pause: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
+do -- dev rewind / restore
+    local M, ns = setup()
+    local D = ns.Data
+    ns.Report("Recent-Guy", "x")
+    local n = D.TreeCount()
+    ns.devInstall = true
+    ns.UI.Slash("dev rewind 1")
+    check(D.TreeCount() == n - 1 and not D.IsListed("Recent-Guy"), "dev rewind: recent entry removed")
+    ns.UI.Slash("dev restore")
+    check(D.TreeCount() == n and D.IsListed("Recent-Guy"), "dev restore: back")
+    -- alone: rewind, start the test peer, sync brings everything back (also outside a guild)
+    for i = 1, 30 do ns.Report("Old" .. i .. "-Guy", "x") end
+    local full = D.TreeCount()
+    ns.UI.Slash("dev rewind 1")
+    check(D.TreeCount() == 0, "dev solo: rewound to empty")
+    M.guild = false
+    local origIG = IsInGuild
+    IsInGuild = function() return false end
+    ns.UI.Slash("dev peer")
+    M.advance(5)
+    ns.UI.Slash("sync")
+    M.advance(30)
+    check(D.TreeCount() == full, "dev solo: peer gave everything back (" .. D.TreeCount() .. "/" .. full .. ")")
+    -- and the other way: an entry only we have reaches the peer
+    ns.Report("Solo-Only", "x")
+    ns.UI.Slash("sync")
+    M.advance(30)
+    ns.UI.Slash("dev")
+    IsInGuild = origIG
+    ns.UI.Slash("dev peer off")
+    check(#M.errors == 0, "dev: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
+do -- sync between many copies over a simulated network (tests/SupGuildBlacklist/net.lua)
+    setup()
+    local t0 = os.clock()
+    dofile("tests/SupGuildBlacklist/net.lua")(check, { LS = LibStub("LibSerialize"), LD = LibStub("LibDeflate") })
+    print(string.format("  network simulation: %.1f s", os.clock() - t0))
 end
 
 print(string.format("%d passed, %d failed", passed, failures))
