@@ -278,14 +278,14 @@ do -- warnings, /gban, /gwarn, alert cooldown
     local shown = {}
     StaticPopup_Show = function(which, text) shown[#shown + 1] = { which, text } end
     check(ns.Mark.Alert("Shady-Dealer"), "alert: first time shown")
-    check(shown[1] and shown[1][2]:find("talks a lot", 1, true) and shown[1][2]:find("WARNING", 1, true), "alert: warning text")
+    check(shown[1] and shown[1][2]:find("talks a lot", 1, true) and shown[1][2]:find("|cffffa000Shady Dealer", 1, true), "alert: warning text")
     check(not ns.Mark.Alert("Shady-Dealer"), "alert: cooldown blocks repeat")
     GetServerTime = function() return 1765900000 + 86401 end
     check(ns.Mark.Alert("Shady-Dealer"), "alert: shown again after a day")
     ns.UI.Ban("ninja looted")
     check(D.IsBanned("Shady-Dealer"), "gban: banned")
     check(ns.Mark.Alert("Shady-Dealer"), "alert: new report bypasses cooldown")
-    check(shown[#shown][2]:find("ninja looted", 1, true) and shown[#shown][2]:find("BLACKLISTED", 1, true),
+    check(shown[#shown][2]:find("ninja looted", 1, true) and shown[#shown][2]:find("|cffff4040Shady Dealer", 1, true),
         "alert: latest ban reason")
     ns.UI.Warn("later warning")
     ns.Mark.Alert("Shady-Dealer", true)

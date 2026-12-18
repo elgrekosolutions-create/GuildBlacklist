@@ -320,12 +320,10 @@ end)
 
 --- Chat line for an entry someone else added.
 function Sync.Announce(e)
-    if e.k == "report" and e.s == "warn" then
-        ns.Print("%s added a warning on |cffffffff%s|r: %s", D.Display(e.by), D.Display(e.t), e.r)
-    elseif e.k == "report" then
-        ns.Print("%s blacklisted |cffffffff%s|r: %s", D.Display(e.by), D.Display(e.t), e.r)
+    if e.k == "report" then
+        ns.Print("%s added %s: %s", D.Display(e.by), D.Colored(e.t), e.r)
     else
-        ns.Print("%s absolved |cffffffff%s|r: %s", D.Display(e.by), D.Display(e.t), e.r)
+        ns.Print("%s absolved %s: %s", D.Display(e.by), D.Colored(e.t), e.r)
     end
 end
 
@@ -394,7 +392,7 @@ function ns.Absolve(target, reason, ref, test)
         key = D.Lookup(target) or key
     end
     local active = key and D.ActiveReports(key) or {}
-    if #active == 0 then return nil, "not blacklisted" end
+    if #active == 0 then return nil, "not on the list" end
     if not test then
         local real = false
         for i = 1, #active do if not active[i].temp then real = true end end

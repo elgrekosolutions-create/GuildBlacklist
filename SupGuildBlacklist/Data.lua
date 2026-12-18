@@ -58,6 +58,16 @@ function D.Short(key) return key and key:match("^[^-]+") end
 --- "Jack-Smith" -> "Jack Smith" (how the game wants names for /target, whisper, invite)
 function D.Display(key) return key and (key:gsub("%-", " ")) end
 
+-- Status is shown by name colour only: red = blacklisted, yellow = warning, green = cleared.
+D.RED, D.YELLOW, D.GREEN = "ff4040", "ffa000", "40ff40"
+
+--- A name coloured by its current status (white if never listed).
+function D.Colored(name)
+    local key, _, banned = D.Lookup(name)
+    local color = banned and D.RED or key and D.YELLOW or (#D.History(name or "") > 0 and D.GREEN) or "ffffff"
+    return string.format("|cff%s%s|r", color, D.Display(key or D.Key(name) or name))
+end
+
 function D.Reason(r)
     r = type(r) == "string" and trim(r) or ""
     r = trim(r:gsub("|", "")) -- no chat escape codes (links, textures, colours) from anyone

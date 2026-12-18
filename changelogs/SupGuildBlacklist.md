@@ -1,6 +1,15 @@
 # SupGuildBlacklist changelog
 
-## Unreleased
+## 0.4.1
+- Status is now shown by name color everywhere (red = blacklisted, yellow = warning, green = cleared) instead of mixed "banned"/"blacklisted"/"warning" labels.
+- Right-click the minimap button for options; the list window has an Options button.
+- The Undo button only shows on your own reports (others are cleared with Absolve player).
+- Fixed the player name overlapping the buttons in the list window.
+- Options panel (Esc > Options > AddOns, or /sgbl options).
+- Alert popups now only show when a listed player is in your group or raid, whispers you (or you whisper them), invites you or opens a trade. Alerts for anyone you target or hover (e.g. in a city) are an option, off by default.
+- Blacklist and Warn options in more right-click menus (Recent Allies, chat names, Battle.net friends).
+- The right-click menu entries no longer appear on NPCs, pets, yourself or guildmates.
+- New icon (addon list, minimap button).
 
 ## 0.4.0
 - Right-click the minimap button for options; the list window has an Options button.

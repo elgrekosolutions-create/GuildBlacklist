@@ -20,8 +20,7 @@ local TEST_TAG = "[TEST, not shared, gone in 5 min] "
 local function report(name, reason, warn, test)
     local e, err = ns.Report(name, reason, warn, test)
     if not e then ns.Print("|cffff4040Not added:|r %s", err); return end
-    ns.Print("%s%s |cffffffff%s|r: %s", test and TEST_TAG or "",
-        e.s == "warn" and "Warning added on" or "Blacklisted", D.Display(e.t), e.r)
+    ns.Print("%sAdded %s: %s", test and TEST_TAG or "", D.Colored(e.t), e.r)
     selected = e.t
     UI.Refresh()
 end
@@ -119,9 +118,8 @@ local function initTargetRow(row, item)
         row.reason:SetWordWrap(false)
         row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
     end
-    local status = item.banned and "|cffff4040banned|r" or item.active > 0 and "|cffffa000warning|r"
-        or "|cff40ff40absolved|r"
-    row.text:SetText(string.format("%s  %s", D.Display(item.key), status))
+    local color = item.banned and D.RED or item.active > 0 and D.YELLOW or D.GREEN
+    row.text:SetText(string.format("|cff%s%s|r", color, D.Display(item.key)))
     row.date:SetText(date("%Y-%m-%d", item.last.at))
     -- latest reason that matters: the ban, else the warning, else why they were absolved
     local open = D.ActiveReports(item.key)
@@ -147,13 +145,13 @@ local function initHistoryRow(row, e)
     end
     local what
     if e.k == "report" then
-        local label = e.s == "warn" and "WARNING" or "BAN"
+        local label = e.s == "warn" and "Warning" or "Blacklist"
         what = D.IsOpen(e) and ((e.s == "warn" and "|cffffa000" or "|cffff4040") .. label .. "|r")
             or ("|cff999999" .. label:lower() .. " (cleared)|r")
     elseif e.ref then
-        what = "|cff40ff40UNDO REPORT|r"
+        what = "|cff40ff40Undone|r"
     else
-        what = "|cff40ff40ABSOLVED|r"
+        what = "|cff40ff40Absolved|r"
     end
     if e.temp then what = "|cff00ccff[TEST]|r " .. what end
     row.text:SetText(string.format("|cffaaaaaa%s|r %s by |cffffd100%s|r\n%s",
@@ -211,7 +209,7 @@ local function build()
     searchBox:SetScript("OnEnterPressed", searchBox.ClearFocus)
     filters = {}
     local prev = searchBox
-    for _, f in ipairs({ { "bans", "|cffff4040Bans|r", true }, { "warns", "|cffffa000Warnings|r", true },
+    for _, f in ipairs({ { "bans", "|cffff4040Blacklist|r", true }, { "warns", "|cffffa000Warnings|r", true },
         { "absolved", "|cff40ff40Absolved|r", false } }) do
         local cb = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
         cb:SetSize(24, 24)
@@ -278,8 +276,7 @@ function UI.Refresh()
         for i = #h, 1, -1 do hist[#hist + 1] = h[i] end -- newest first
         local open = D.ActiveReports(selected)
         local n = #open
-        header:SetText(D.Display(selected) .. (D.LatestBan(open) and "  |cffff4040blacklisted|r"
-            or n > 0 and "  |cffffa000warning|r" or "  |cff40ff40clear|r"))
+        header:SetText(D.Colored(selected))
         absolveBtn:SetEnabled(n > 0)
         frame.againBtn:Enable()
     else
@@ -368,8 +365,8 @@ local function slash(msg)
         absolve(name, reason)
     elseif cmd == "check" then
         local key, active = D.Lookup(rest)
-        if not key then ns.Print("%s is not blacklisted.", rest); return end
-        ns.Print("%s is blacklisted (%d report%s):", D.Display(key), #active, #active == 1 and "" or "s")
+        if not key then ns.Print("%s is not on the list.", rest); return end
+        ns.Print("%s (%d report%s):", D.Colored(key), #active, #active == 1 and "" or "s")
         for _, e in ipairs(active) do
             ns.Print("  %s %s - %s", ns.Util.FormatTime(e.at), D.Display(e.by), e.r)
         end

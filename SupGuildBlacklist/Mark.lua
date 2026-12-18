@@ -67,10 +67,10 @@ function Mark.Alert(name, force)
     local now = ns.Util.Now()
     if not force and seen and seen.id == e.id and now - seen.at < Mark.COOLDOWN then return false end
     SupGuildBlacklistDB.alerted[key] = { at = now, id = e.id }
-    local title = banned and "|cffff2020BLACKLISTED|r" or "|cffffa000WARNING|r"
-    local text = string.format("%s: |cffffffff%s|r\n\n%s\n\n|cffaaaaaa%s, %s|r", title, D.Display(key), e.r,
+    local shown = D.Colored(key)
+    local text = string.format("Guild Blacklist\n\n%s\n\n%s\n\n|cffaaaaaa%s, %s|r", shown, e.r,
         D.Display(e.by), ns.Util.FormatTime(e.at))
-    ns.Print("%s %s: %s", title, D.Display(key), e.r)
+    ns.Print("%s: %s", shown, e.r)
     if StaticPopup_Show then StaticPopup_Show("SGBL_ALERT", text) end
     if PlaySound and SOUNDKIT then PlaySound(banned and SOUNDKIT.RAID_WARNING or SOUNDKIT.READY_CHECK) end
     return true
@@ -105,7 +105,7 @@ local function addTooltip(tooltip)
     if not unit then return end
     local key, active, banned = listedUnit(unit)
     if not key then return end
-    tooltip:AddLine(banned and "|cffff4040GUILD BLACKLIST|r" or "|cffffa000GUILD WARNING|r")
+    tooltip:AddLine("Guild Blacklist", 1, banned and 0.25 or 0.63, banned and 0.25 or 0)
     for i = math.max(1, #active - 2), #active do
         local e = active[i]
         tooltip:AddLine(string.format("%s - %s (%s)", ns.Util.FormatTime(e.at), e.r, D.Display(e.by)), 1, 1, 1, true)
