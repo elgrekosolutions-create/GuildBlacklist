@@ -156,7 +156,8 @@ ns:On("ADDON_LOADED", function(name)
         schema = 1,
         entries = {},
         alerted = {},
-        profile = { alerts = true, markNames = true, tooltip = true, minimap = { angle = 200 } },
+        profile = { alerts = true, alertAlways = false, alertGroup = true, alertWhisper = true,
+            alertInvite = true, alertTrade = true, markNames = true, tooltip = true, minimap = { angle = 200 } },
     })
     SupGuildBlacklistCharDB = SupGuildBlacklistCharDB or {}
     ns.db = SupGuildBlacklistDB.profile

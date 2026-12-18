@@ -1,6 +1,6 @@
 -- Mark: paint banned players' names black on nameplates, raid/party frames and target/focus frames
 -- (warnings do not change the name), add a tooltip line, and pop up an alert when you meet a listed
--- player (target, mouseover, group), at most once a day each.
+-- player (group, whisper, invite, trade; optionally anywhere), at most once a day each.
 -- Names are secret in combat inside instances: then we simply skip (nothing is compared or stored).
 local _, ns = ...
 
@@ -76,8 +76,17 @@ function Mark.Alert(name, force)
     return true
 end
 
-local function alertUnit(unit)
-    if not ns.db.alerts or not UnitExists(unit) or not S.Bool(UnitIsPlayer(unit)) then return end
+-- When to alert (Options): in your group/raid, whispers (either way), invites and trade are on by default;
+-- "anywhere" (target/mouseover, e.g. a stranger in a capital city) is off by default.
+local function alertName(name, setting)
+    name = S.Str(name)
+    if not ns.db.alerts or not ns.db[setting] or not name or name == "" then return end
+    if not ns.Guild.IsMember(name) then Mark.Alert(name) end
+end
+Mark.AlertName = alertName
+
+local function alertUnit(unit, setting)
+    if not ns.db.alerts or not ns.db[setting] or not UnitExists(unit) or not S.Bool(UnitIsPlayer(unit)) then return end
     local name = ns.Util.FullName(unit)
     if name and not ns.Guild.IsMember(name) then Mark.Alert(name) end
 end
@@ -86,7 +95,7 @@ local function scanGroup()
     if not IsInGroup() then return end
     local prefix, n = "party", GetNumGroupMembers() - 1
     if IsInRaid() then prefix, n = "raid", GetNumGroupMembers() end
-    for i = 1, n do alertUnit(prefix .. i) end
+    for i = 1, n do alertUnit(prefix .. i, "alertGroup") end
 end
 
 local function addTooltip(tooltip)
@@ -127,7 +136,11 @@ ns:On("NAME_PLATE_UNIT_ADDED", function(unit)
     local plate = C_NamePlate.GetNamePlateForUnit(unit)
     if plate then paintFrame(plate.UnitFrame) end
 end)
-ns:On("PLAYER_TARGET_CHANGED", function() paintTargetFrames(); alertUnit("target") end)
-ns:On("UPDATE_MOUSEOVER_UNIT", function() alertUnit("mouseover") end)
+ns:On("PLAYER_TARGET_CHANGED", function() paintTargetFrames(); alertUnit("target", "alertAlways") end)
+ns:On("UPDATE_MOUSEOVER_UNIT", function() alertUnit("mouseover", "alertAlways") end)
+ns:On("CHAT_MSG_WHISPER", function(_, sender) alertName(sender, "alertWhisper") end)
+ns:On("CHAT_MSG_WHISPER_INFORM", function(_, target) alertName(target, "alertWhisper") end)
+ns:On("PARTY_INVITE_REQUEST", function(sender) alertName(sender, "alertInvite") end)
+ns:On("TRADE_SHOW", function() alertUnit("NPC", "alertTrade") end)
 ns:On("PLAYER_FOCUS_CHANGED", paintTargetFrames)
 ns:On("GROUP_ROSTER_UPDATE", scanGroup)

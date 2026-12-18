@@ -158,7 +158,8 @@ local function initHistoryRow(row, e)
     if e.temp then what = "|cff00ccff[TEST]|r " .. what end
     row.text:SetText(string.format("|cffaaaaaa%s|r %s by |cffffd100%s|r\n%s",
         ns.Util.FormatTime(e.at), what, D.Display(e.by), e.r))
-    local canUndo = e.k == "report" and D.IsOpen(e)
+    -- only your own reports can be undone; other people's are cleared with "Absolve player"
+    local canUndo = e.k == "report" and D.IsOpen(e) and e.by == ns.me
     row.undo:SetShown(canUndo)
     row.undo:SetScript("OnClick", function() UI.AskAbsolve(e.t, e.id) end)
 end
@@ -234,18 +235,23 @@ local function build()
 
     header = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     header:SetPoint("TOPLEFT", targetList, "TOPRIGHT", 24, 0)
+    header:SetPoint("RIGHT", frame, "RIGHT", -34, 0)
     header:SetJustifyH("LEFT")
+    header:SetWordWrap(false)
     absolveBtn = button(frame, 110, "Absolve player", function()
         if selected then UI.AskAbsolve(selected) end
     end)
-    absolveBtn:SetPoint("TOPRIGHT", -34, -128)
+    absolveBtn:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -8)
     local againBtn = button(frame, 90, "Report again", function() if selected then UI.AskReport(selected) end end)
     againBtn:SetPoint("RIGHT", absolveBtn, "LEFT", -4, 0)
     frame.againBtn = againBtn
 
     historyList = makeList(frame, 40, initHistoryRow)
-    historyList:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -16)
+    historyList:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -38)
     historyList:SetPoint("BOTTOMRIGHT", -34, 14)
+
+    local optBtn = button(frame, 70, "Options", function() ns.Options.Open() end)
+    optBtn:SetPoint("TOPRIGHT", -20, -28)
 
     frame:SetScript("OnShow", function() UI.Refresh() end)
 end
@@ -299,12 +305,21 @@ end
 ---------------------------------------------------------------- right-click menu on players
 
 local MENUS = { "MENU_UNIT_PLAYER", "MENU_UNIT_ENEMY_PLAYER", "MENU_UNIT_PARTY", "MENU_UNIT_RAID_PLAYER",
-    "MENU_UNIT_FRIEND", "MENU_UNIT_TARGET", "MENU_UNIT_FOCUS", "MENU_UNIT_COMMUNITIES_GUILD_MEMBER" }
+    "MENU_UNIT_FRIEND", "MENU_UNIT_TARGET", "MENU_UNIT_FOCUS", "MENU_UNIT_COMMUNITIES_GUILD_MEMBER",
+    -- Recent Allies list (exact tag unconfirmed: unknown tags are simply never opened; /sgbl menutags finds it)
+    "MENU_UNIT_RECENT_ALLY", "MENU_UNIT_RECENT_ALLIES", "MENU_RECENT_ALLY", "MENU_UNIT_RECENT_ALLY_OFFLINE",
+    "MENU_UNIT_CHAT_ROSTER", "MENU_UNIT_BN_FRIEND", "MENU_UNIT_FRIEND_OFFLINE", "MENU_UNIT_OTHER_PLAYER" }
 
 local function addMenu(_, root, ctx)
     if not ctx or type(ctx.name) ~= "string" then return end
     local name = ctx.server and ctx.server ~= "" and (ctx.name .. "-" .. ctx.server) or ctx.name
-    if ctx.unit then name = ns.Util.FullName(ctx.unit) or name end
+    if ctx.unit then
+        -- players only (the same unit menus open on NPCs, pets and companions)
+        if not ns.Secret.Bool(UnitIsPlayer(ctx.unit)) then return end
+        name = ns.Util.FullName(ctx.unit) or name
+    end
+    local key = D.Key(name)
+    if not key or key == ns.me or ns.Guild.IsMember(key) then return end -- never for yourself or guildmates
     root:CreateDivider()
     root:CreateTitle("Guild Blacklist")
     if D.IsListed(name) then
@@ -331,6 +346,7 @@ local HELP = {
     "/sgbl check <name> - show a player's status",
     "/sgbl sync - ask the guild for missing entries",
     "/sgbl minimap - show or hide the minimap button",
+    "/sgbl options - alert and display settings",
 }
 
 local function slash(msg)
@@ -359,6 +375,16 @@ local function slash(msg)
         end
     elseif cmd == "minimap" then
         ns.Minimap.Toggle()
+    elseif cmd == "options" or cmd == "config" then
+        ns.Options.Open()
+    elseif cmd == "menutags" then
+        -- open any right-click menu within 5 s; prints the open menu's tags (to support a new menu)
+        if Menu and Menu.PrintOpenMenuTags then
+            ns.Print("Open the right-click menu now (5 s)...")
+            C_Timer.After(5, function() Menu.PrintOpenMenuTags() end)
+        else
+            ns.Print("This client has no Menu.PrintOpenMenuTags.")
+        end
     elseif cmd == "sync" then
         ns.Sync.Hello()
         ns.Print("Asked the guild for missing entries (%s).", D.Hash())
@@ -411,8 +437,8 @@ ns:On("ID_LOADED", function()
     local ldb = LibStub("LibDataBroker-1.1", true)
     if ldb then
         ldb:NewDataObject(ADDON, {
-            type = "launcher", text = "Blacklist", icon = "Interface\\Icons\\Ability_Rogue_Disguise",
-            OnClick = function() UI.Toggle() end,
+            type = "launcher", text = "Blacklist", icon = "Interface\\AddOns\\SupGuildBlacklist\\Media\\Icon",
+            OnClick = function(_, mouse) if mouse == "RightButton" then ns.Options.Open() else UI.Toggle() end end,
         })
     end
 end)

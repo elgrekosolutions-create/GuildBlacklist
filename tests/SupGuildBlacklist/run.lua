@@ -320,6 +320,37 @@ do -- dev test commands: local only, expire after 5 minutes; /gabsolve
     check(#M.errors == 0, "dev: no Lua errors " .. table.concat(M.errors, "; "))
 end
 
+do -- alert triggers: group/whisper/invite/trade on, anywhere off by default
+    local M, ns = setup()
+    UnitFullName = function(u) local x = M.units[u]; if x then return x.name, x.realm end end
+    M.unit("target", { name = "Shady", realm = "Dealer", guid = "Player-1-0009", level = 60, health = 1, max = 1, isPlayer = true })
+    ns.UI.Ban("scammer")
+    local shown = 0
+    StaticPopup_Show = function() shown = shown + 1 end
+    check(ns.db.alertAlways == false and ns.db.alertWhisper and ns.db.alertGroup, "triggers: defaults")
+    M.fire("PLAYER_TARGET_CHANGED"); M.fire("UPDATE_MOUSEOVER_UNIT")
+    check(shown == 0, "triggers: no popup for target/mouseover by default (city)")
+    M.fire("CHAT_MSG_WHISPER", "hi", "Shady-Dealer")
+    check(shown == 1, "triggers: whisper received alerts")
+    SupGuildBlacklistDB.alerted = {}
+    ns.db.alertWhisper = false
+    M.fire("CHAT_MSG_WHISPER_INFORM", "hi", "Shady-Dealer")
+    check(shown == 1, "triggers: whisper setting off")
+    M.fire("PARTY_INVITE_REQUEST", "Shady-Dealer")
+    check(shown == 2, "triggers: invite alerts")
+    SupGuildBlacklistDB.alerted = {}
+    M.unit("NPC", M.units.target)
+    M.fire("TRADE_SHOW")
+    check(shown == 3, "triggers: trade alerts")
+    SupGuildBlacklistDB.alerted = {}
+    ns.db.alertAlways = true
+    M.fire("PLAYER_TARGET_CHANGED")
+    check(shown == 4, "triggers: anywhere when enabled")
+    ns.UI.Slash("options")
+    StaticPopup_Show = nil
+    check(#M.errors == 0, "triggers: no Lua errors " .. table.concat(M.errors, "; "))
+end
+
 do -- minimap button
     local M, ns = setup()
     check(_G.SupGuildBlacklistMinimapButton ~= nil, "minimap: button created")
